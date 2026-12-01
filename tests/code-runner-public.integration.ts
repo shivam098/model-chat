@@ -90,7 +90,7 @@ try {
     for (const stranger of [bob.context, admin.context]) assert.equal((await stranger.request.get(`/api/chats/${chatId}/files/${file.id}/preview`)).status(), 404);
   }
   await page.reload();
-  await expect.poll(() => page.locator("img.generated-preview").evaluateAll(images => images.filter(image => (image as HTMLImageElement).naturalWidth > 0).length), { timeout: 30_000 }).toBeGreaterThanOrEqual(2);
+  await expect.poll(() => page.locator("figure.gen-image img").evaluateAll(images => images.filter(image => (image as HTMLImageElement).naturalWidth > 0).length), { timeout: 30_000 }).toBeGreaterThanOrEqual(2);
   await expect.poll(() => page.locator("video.generated-preview").first().evaluate(video => (video as HTMLVideoElement).readyState >= 1), { timeout: 30_000 }).toBe(true);
   await expect(page.getByRole("link", { name: "Open PDF preview of report.pdf" })).toBeVisible();
   await page.screenshot({ path: "test-results/code-runner-live-desktop.png", fullPage: true, animations: "disabled" });

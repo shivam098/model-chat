@@ -109,8 +109,10 @@ export interface Attachment {
   linkedMessageIds?: string[];
   preview?: "image" | "video" | "pdf" | null;
 }
+/** Generated files shown in the chat. Images other than PNG/JPEG/GIF/WebP are drawn as a PNG for display (lib/image-render.ts). */
 export const PREVIEW_TYPES: Record<string, "image" | "video" | "pdf"> = {
   "image/png": "image", "image/jpeg": "image", "image/gif": "image", "image/webp": "image",
+  "image/svg+xml": "image", "image/bmp": "image", "image/tiff": "image", "image/avif": "image",
   "video/mp4": "video", "video/webm": "video", "application/pdf": "pdf",
 };
 export interface ChatDetail {

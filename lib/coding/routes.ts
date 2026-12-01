@@ -10,9 +10,10 @@ import { createChatStream, type StreamSecurity } from "../stream";
 import { codingStatus, requireCoding } from "./access";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
-import { SCREENSHOT_NAME, codingRunner, decideApproval, disposeCodeSession, listProcesses, stopProcess } from "./agent";
+import { PROJECT_IMAGE, SCREENSHOT_NAME, codingRunner, decideApproval, disposeCodeSession, listProcesses, stopProcess } from "./agent";
 import { createProject, isBlockedPath, isInside, listProjects, validateProjectPath } from "./paths";
 import { createPreview, revokePreviews } from "./preview";
+import { displayImage, RENDER_MAX_BYTES } from "../image-render";
 
 const appPort = () => Number(process.env.PORT || 3210);
 
@@ -49,6 +50,10 @@ export async function handleCodeApi(request: Request, s: string[], ctx: AccessCo
     if (chat.mode !== "code") throw new AppError(404, "Not a coding chat.");
     if (s.length === 4 && s[3] === "processes" && method === "GET") return Response.json({ processes: await listProcesses(chatId, user.id) });
     if (s.length === 5 && s[3] === "screenshots" && method === "GET") return screenshot(chat.projectPath!, decodeURIComponent(s[4]));
+    if (s.length === 4 && s[3] === "image" && method === "GET") {
+      const params = new URL(request.url).searchParams;
+      return await projectImage(chat.projectPath!, params.get("path") || "", params.get("download") === "1");
+    }
     if (s.length === 6 && s[3] === "processes" && s[5] === "stop" && method === "POST") {
       const result = await stopProcess(chatId, user.id, s[4]);
       audit("code.process.stop", chatId, s[4]);
@@ -67,6 +72,32 @@ export async function handleCodeApi(request: Request, s: string[], ctx: AccessCo
 export async function disposeCodeChat(chatId: string) {
   revokePreviews(chatId);
   await disposeCodeSession(chatId);
+}
+
+// An image anywhere inside the project (not a blocked location), for the thumbnails on command and file cards: shown as an
+// image (SVG and other formats drawn as a PNG, never run), or downloaded as the original with ?download=1. Nothing else is served.
+const PROJECT_IMAGE_MAX = 200 * 1024 * 1024;
+export async function projectImage(project: string, relative: string, download: boolean) {
+  const missing = () => new AppError(404, "Image not found.");
+  if (!relative || relative.length > 1024 || relative.includes("\0") || path.isAbsolute(relative) || !PROJECT_IMAGE.test(relative)) throw missing();
+  let root: string, file: string;
+  try { root = realpathSync.native(project); file = realpathSync.native(path.resolve(root, relative)); } catch { throw missing(); }
+  if (!isInside(file, root) || isBlockedPath(file) || !PROJECT_IMAGE.test(file)) throw missing();
+  const info = statSync(file);
+  if (!info.isFile() || info.size > PROJECT_IMAGE_MAX) throw missing();
+  const name = path.basename(file);
+  const headers = { "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "default-src 'none'", "Cross-Origin-Resource-Policy": "same-origin" };
+  if (download) {
+    const bytes = readFileSync(file);
+    return new Response(new Uint8Array(bytes), { headers: { ...headers, "Content-Type": "application/octet-stream", "Content-Length": String(bytes.length),
+      "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(name).replace(/'/g, "%27")}` } });
+  }
+  if (info.size > RENDER_MAX_BYTES) throw new AppError(415, "This image is too large to show here. Download it instead.");
+  const extension = path.extname(file).slice(1).toLowerCase();
+  const expected = extension === "svg" ? "image/svg+xml" : extension === "bmp" || extension === "dib" ? "image/bmp" : "";
+  const shown = await displayImage(readFileSync(file), expected, `project:${file}:${info.size}:${info.mtimeMs}`);
+  return new Response(new Uint8Array(shown.bytes), { headers: { ...headers, "Content-Type": shown.type, "Content-Length": String(shown.bytes.length),
+    "Content-Disposition": `inline; filename*=UTF-8''${encodeURIComponent(name).replace(/'/g, "%27")}` } });
 }
 
 // A screenshot a command saved under the project's .modelchat/screenshots folder: only real images, only from there.

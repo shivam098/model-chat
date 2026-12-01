@@ -10,6 +10,7 @@ import { isolatedRuntimeEnvironment } from "../copilot-account";
 import { AppError } from "../errors";
 import type { ThinkingLevel } from "../thinking";
 import { applyDecision, emptyAllowances, gate, type Allowances, type ApprovalCard, type Decision } from "./policy";
+import { isBlockedPath } from "./paths";
 
 type Audit = (action: string, objectId: string | null, outcome: "allowed" | "denied" | "error", reason: string | null) => void;
 type ReasoningEffort = ThinkingLevel;
@@ -63,7 +64,7 @@ export function codingInstruction(project: string) {
     mac ? "This is a Mac: use zsh/bash and the installed tools (Homebrew, Xcode, xcodebuild, xcrun simctl, xcodegen). Never ask for Apple ID details or passwords; signing and keychain prompts appear on the Mac itself, for the owner."
       : "This is Windows: use PowerShell and the installed tools (node/npm, python, dotnet, git). Package installs use the machine's configured feeds; if a download is blocked, report it rather than working around it.",
     ...(mac ? ["iOS apps: a project with project.yml is an XcodeGen project (run xcodegen generate after changing it or adding files; never hand-edit .xcodeproj). If it has ios.sh, use ./ios.sh build, ./ios.sh run (installs and launches it in the iPhone Simulator and saves a screenshot) and ./ios.sh test. For a new iOS app without it, suggest the owner create a project from Model Chat's iOS template, or write an XcodeGen project.yml. Fix build errors and run the tests before saying it works."] : []),
-    "To show the owner an image (for example a Simulator or app screenshot), save it as a PNG or JPEG in .modelchat/screenshots/ inside the project; Model Chat shows it with the command that created it.",
+    "Images a command creates or changes inside the project (PNG, JPEG, GIF, WebP, SVG, BMP, TIFF, AVIF) are shown to the owner with that command, and images you write as files are shown on the file change. Save screenshots (for example of the Simulator or an app) as PNG in .modelchat/screenshots/ inside the project.",
     "For web apps and other long-running commands (dev servers, watchers), run them with the shell tool in mode \"async\" without detach, bound to 127.0.0.1, and print the URL. They then appear in Model Chat's process list, where the owner can stop them, and end with the coding session. Don't use detach, Start-Process, Start-Job, nohup, disown, setsid or a trailing &: Model Chat refuses them because it couldn't stop the process.",
     "Keep replies short: what you changed, how to run it, and anything that needs the owner.",
   ].join("\n");
@@ -112,17 +113,30 @@ function tidyDiff(session: CodeSession, diff: string) {
   return diff.split(/\r?\n/).map(line => /^(diff --git|---|\+\+\+) /.test(line) ? line.replace(prefix, "$1") : line).join("\n").slice(0, 64_000);
 }
 const writeAction = (intention: unknown, diff: string) => /^--- (a\/)?\/?dev\/null/m.test(diff) || /creat/i.test(String(intention || "")) ? "Created" : /delet/i.test(String(intention || "")) ? "Deleted" : "Edited";
-// Images a command saved in the project's .modelchat/screenshots folder (for example a Simulator screenshot) are shown on its card.
+// Images a command created or changed anywhere in the project (for example a chart a script saved, or a Simulator screenshot
+// in .modelchat/screenshots) are shown on its card, newest first. The walk skips dependency, build-cache and hidden folders.
 export const SCREENSHOT_NAME = /^[A-Za-z0-9._-]{1,120}\.(png|jpe?g|gif|webp)$/i;
-const newScreenshots = (session: CodeSession, since: number) => screenshotsSince(session.project, since);
-export function screenshotsSince(project: string, since: number) {
-  const folder = path.join(project, ".modelchat", "screenshots");
-  try {
-    return readdirSync(folder, { withFileTypes: true })
-      .filter(entry => entry.isFile() && SCREENSHOT_NAME.test(entry.name))
-      .map(entry => ({ name: entry.name, at: statSync(path.join(folder, entry.name)).mtimeMs }))
-      .filter(file => file.at >= since - 2000).sort((a, b) => b.at - a.at).slice(0, 4).map(file => file.name);
-  } catch { return []; }
+export const PROJECT_IMAGE = /\.(png|jpe?g|gif|webp|svg|bmp|dib|tiff?|avif)$/i;
+const SKIPPED_FOLDERS = new Set(["node_modules", "__pycache__", "venv", "env", "Pods", "DerivedData", "bin", "obj", "target", "vendor"]);
+const newScreenshots = (session: CodeSession, since: number) => imagesSince(session.project, since);
+export function imagesSince(project: string, since: number, limit = 6) {
+  const found: { file: string; at: number }[] = [];
+  let visited = 0;
+  const walk = (folder: string, depth: number) => {
+    let entries;
+    try { entries = readdirSync(folder, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      if (++visited > 5000) return;
+      const full = path.join(folder, entry.name);
+      if (entry.isDirectory()) {
+        if (depth < 6 && !SKIPPED_FOLDERS.has(entry.name) && (!entry.name.startsWith(".") || entry.name === ".modelchat")) walk(full, depth + 1);
+      } else if (entry.isFile() && PROJECT_IMAGE.test(entry.name)) {
+        try { const at = statSync(full).mtimeMs; if (at >= since - 2000 && !isBlockedPath(full)) found.push({ file: path.relative(project, full).split(path.sep).join("/"), at }); } catch { /* Gone. */ }
+      }
+    }
+  };
+  walk(project, 0);
+  return found.sort((a, b) => b.at - a.at).slice(0, limit).map(item => item.file);
 }
 function snapshot(session: CodeSession, card: Card): CodeEvent {
   return { id: card.id, chatId: session.chatId, messageId: card.messageId, seq: card.seq, kind: card.kind, data: card.data, createdAt: card.createdAt, updatedAt: Date.now() };
@@ -198,8 +212,10 @@ function onToolComplete(session: CodeSession, data: { toolCallId: string; succes
     if (card.kind === "command") {
       const result = data.result?.content || data.error?.message || "";
       if (!card.data.output && result) patch.output = result.slice(-64_000);
-      const images = newScreenshots(session, card.createdAt);
-      if (images.length) patch.images = images;
+      // Image files the model wrote itself already show on their own file cards.
+      const written = new Set([...session.cards.values()].filter(other => other.kind === "file").map(other => String(other.data.path || "").replace(/\\/g, "/").toLowerCase()));
+      const images = newScreenshots(session, card.createdAt).filter(file => !written.has(file.toLowerCase()));
+      if (images.length) patch.projectImages = images;
     } else if (failed && data.error?.message) patch.error = data.error.message.slice(0, 2000);
     upsert(session, key, card.kind, patch);
     if (card.kind === "command" || card.kind === "file") {

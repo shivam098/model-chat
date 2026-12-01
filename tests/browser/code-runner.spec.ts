@@ -62,9 +62,10 @@ open('/work/output/drawing.svg', 'w').write('<svg xmlns="http://www.w3.org/2000/
   } finally { db.close(); }
   await page.goto(`/?chat=${chatId}`);
   await expect(page.locator(".message.assistant")).toContainText("synthetic outputs");
-  await expect(page.locator("img.generated-preview")).toHaveCount(2);
+  // Images show in the reply (no download chip of their own); the SVG is drawn as a PNG, so its onload script never runs.
+  for (const name of ["chart.png", "wave.gif"]) await expect.poll(() => page.getByRole("img", { name }).evaluate(image => (image as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
+  await expect(page.locator(".sent-files")).not.toContainText("chart.png");
   await expect(page.locator("video.generated-preview")).toHaveCount(1);
-  await expect.poll(() => page.locator("img.generated-preview").evaluateAll(images => images.every(image => (image as HTMLImageElement).naturalWidth > 0))).toBe(true);
   await expect.poll(() => page.locator("video.generated-preview").evaluate(video => (video as HTMLVideoElement).readyState >= 1 && (video as HTMLVideoElement).duration > 0)).toBe(true);
   await expect(page.getByRole("link", { name: "Open PDF preview of report.pdf" })).toBeVisible();
   await page.screenshot({ path: "test-results/code-runner-previews-desktop.png", fullPage: true, animations: "disabled" });
@@ -87,8 +88,11 @@ open('/work/output/drawing.svg', 'w').write('<svg xmlns="http://www.w3.org/2000/
   expect(range.status()).toBe(206);
   expect((await range.body()).length).toBe(100);
   expect(range.headers()["content-range"]).toMatch(/^bytes 0-99\//);
+  const drawing = await preview("drawing.svg");
+  if (drawing.status() === 200) expect(drawing.headers()["content-type"]).toBe("image/png");
+  else expect(drawing.status()).toBe(415);
+  expect((await preview("page.html")).status()).toBe(415);
   for (const name of ["page.html", "drawing.svg"]) {
-    expect((await preview(name)).status()).toBe(415);
     const download = await page.request.get(`/api/chats/${chatId}/files/${ids[name]}`);
     expect(download.headers()["content-type"]).toBe("application/octet-stream");
     expect(download.headers()["content-disposition"]).toMatch(/^attachment;/);

@@ -3,12 +3,18 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self' https://*.trycloudflare.com; img-src data:; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self' https://*.trycloudflare.com; img-src 'self' data:; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <meta name="robots" content="noindex">
 <title>Model Chat</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%238fc79c'/%3E%3Cpath d='M10 22c0-8 5-12 13-12-1 8-5 12-13 12zm0 0 7-7' stroke='%230c1a10' stroke-width='2' fill='none' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
 <meta name="theme-color" content="#131412">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Model Chat">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <style>
   :root { color-scheme: dark; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
   body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: radial-gradient(circle at 50% 32%, rgba(120, 190, 135, .14), rgba(120, 190, 135, .04) 32%, transparent 60%) #131412; color: #ebe8e1; }
@@ -24,6 +30,14 @@
   button { margin-top: 8px; height: 36px; padding: 0 16px; border: 0; border-radius: 8px; background: #8fc79c; color: #0c1a10; font: inherit; font-size: 14px; font-weight: 500; cursor: pointer; box-shadow: 0 0 18px -4px rgba(120, 190, 135, .55); transition: background-color .15s cubic-bezier(.22, 1, .36, 1); }
   button:hover { background: #a7d7b2; }
   :focus-visible { outline: 2px solid #8fc79c; outline-offset: 2px; }
+  body { padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom); }
+  #install { margin-top: 28px; padding: 18px 20px; border: 1px solid #34352f; border-radius: 16px; background: #1b1c19; text-align: left; }
+  #install h2 { margin: 0 0 4px; font-size: 15px; line-height: 22px; font-weight: 600; }
+  #install ol { margin: 8px 0; padding-left: 22px; line-height: 24px; }
+  #install p { margin: 8px 0; }
+  #install button { margin-top: 4px; }
+  #install .note { color: #9c968c; font-size: 13px; line-height: 20px; }
+  body[data-mode="install"] #message, body[data-mode="install"] #fallback, body[data-mode="install"] #actions { display: none; }
 </style>
 <script src="forward.js" defer></script>
 </head>
@@ -33,6 +47,15 @@
   <p id="message" role="status" aria-live="polite">Finding the current Model Chat link…</p>
   <p id="fallback" class="muted" hidden><span id="fallback-text">If nothing happens,</span> <a id="link" href="#" rel="noreferrer">open Model Chat</a>.</p>
   <p id="actions" hidden><button id="retry" type="button">Check again</button></p>
+  <section id="install" aria-labelledby="install-title" hidden>
+    <h2 id="install-title">Install Model Chat on this phone</h2>
+    <p id="install-ready" hidden><button id="install-button" type="button">Install app</button></p>
+    <ol id="install-ios" hidden><li>In Safari, tap <strong>Share</strong> (the square with an arrow).</li><li>Choose <strong>Add to Home Screen</strong>, then <strong>Add</strong>.</li></ol>
+    <p id="install-other" hidden>Open your browser&rsquo;s menu and choose <strong>Install app</strong> or <strong>Add to Home screen</strong>.</p>
+    <p id="install-done" role="status" hidden>Installed. Open Model Chat from your home screen.</p>
+    <p class="note">The app opens this link, which always finds where Model Chat is running now. It shows a small browser bar at the top (on iPhone it may open in a browser view with a Done button). When Model Chat moves to a new address, sign in again.</p>
+    <p><a id="continue" href="./">Open Model Chat now</a></p>
+  </section>
   <noscript><p>This page needs JavaScript to find the current Model Chat link.</p></noscript>
 </main>
 </body>

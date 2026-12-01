@@ -146,8 +146,8 @@ pdf.setFont('Helvetica', 11); pdf.drawString(72, 744, 'Planned 620 USD, actual 6
   await capture(page, "04-conversation", async () => { await page.locator(".conversation").evaluate(node => { node.scrollTop = 0; }); });
   await capture(page, "04b-conversation-sources", async () => { await page.locator(".web-sources").first().evaluate(node => node.scrollIntoView({ block: "center" })); });
   if (outputs) {
-    await expect.poll(() => page.locator("img.generated-preview").evaluateAll(images => images.every(image => (image as HTMLImageElement).naturalWidth > 0))).toBe(true);
-    await capture(page, "05-generated-files", async () => { await page.locator("img.generated-preview").first().scrollIntoViewIfNeeded(); await page.locator(".conversation").evaluate(node => { node.scrollTop -= 160; }); });
+    await expect.poll(() => page.locator("figure.gen-image img").evaluateAll(images => images.every(image => (image as HTMLImageElement).naturalWidth > 0))).toBe(true);
+    await capture(page, "05-generated-files", async () => { await page.locator("figure.gen-image img").first().scrollIntoViewIfNeeded(); await page.locator(".conversation").evaluate(node => { node.scrollTop -= 160; }); });
     await capture(page, "05b-generated-files-pdf-and-video", async () => {
       for (let pass = 0; pass < 2; pass++) { await page.locator(".exhibit-pdf").evaluate(node => node.scrollIntoView({ block: "center" })); await page.waitForTimeout(600); }
     });

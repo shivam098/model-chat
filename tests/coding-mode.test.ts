@@ -10,9 +10,9 @@ import { AccessService } from "../lib/access";
 import { dataDirectory } from "../lib/config";
 import { applyDecision, emptyAllowances, gate } from "../lib/coding/policy";
 import { classifyPath, createProject, mentionsBlocked, validateProjectPath } from "../lib/coding/paths";
-import { screenshot } from "../lib/coding/routes";
+import { projectImage, screenshot } from "../lib/coding/routes";
 import { codingStatus, requireCoding } from "../lib/coding/access";
-import { codingEnvironment, screenshotsSince, verifyCodingTools } from "../lib/coding/agent";
+import { codingEnvironment, imagesSince, verifyCodingTools } from "../lib/coding/agent";
 
 // macOS temp folders resolve under /private, which projects may not use.
 const scratch = () => mkdtempSync(path.join(process.platform === "darwin" ? os.homedir() : os.tmpdir(), "model-chat-coding-test-"));
@@ -79,7 +79,7 @@ test("project folders exclude the app, its data, credentials and whole drives", 
   } finally { rmSync(project, { recursive: true, force: true }); }
 });
 
-test("iOS template projects get a valid app name, tests and ios.sh; screenshots are shown only as real images from the project", () => {
+test("iOS template projects get a valid app name, tests and ios.sh; screenshots and project images are shown only as real images from the project", async () => {
   const root = scratch();
   const saved = process.env.MODEL_CHAT_PROJECTS_DIR;
   process.env.MODEL_CHAT_PROJECTS_DIR = root;
@@ -100,13 +100,27 @@ test("iOS template projects get a valid app name, tests and ios.sh; screenshots 
     writeFileSync(path.join(shots, "sim.png"), Buffer.from("89504e470d0a1a0a0000000d49484452", "hex"));
     writeFileSync(path.join(shots, "fake.png"), "not an image");
     writeFileSync(path.join(shots, "notes.txt"), "text");
-    assert.deepEqual(screenshotsSince(project, Date.now() - 60_000).sort(), ["fake.png", "sim.png"]);
-    assert.deepEqual(screenshotsSince(project, Date.now() + 60_000), [], "Only images saved during the command are attached");
+    // Images a command made anywhere in the project are found, except in dependency and hidden folders.
+    mkdirSync(path.join(project, "out", "charts"), { recursive: true });
+    writeFileSync(path.join(project, "out", "charts", "logo.svg"), '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="#2a7"/></svg>');
+    for (const folder of ["node_modules", ".git"]) { mkdirSync(path.join(project, folder), { recursive: true }); writeFileSync(path.join(project, folder, "hidden.png"), Buffer.from("89504e470d0a1a0a", "hex")); }
+    assert.deepEqual(imagesSince(project, Date.now() - 60_000).sort(), [".modelchat/screenshots/fake.png", ".modelchat/screenshots/sim.png", "out/charts/logo.svg"]);
+    assert.deepEqual(imagesSince(project, Date.now() + 60_000), [], "Only images saved during the command are attached");
     const served = screenshot(project, "sim.png");
     assert.equal(served.headers.get("content-type"), "image/png");
     assert.equal(served.headers.get("content-security-policy"), "default-src 'none'");
     assert.throws(() => screenshot(project, "fake.png"), /isn't a PNG/);
     for (const name of ["../project.yml", "..\\project.yml", "notes.txt", "missing.png", ".modelchat"]) assert.throws(() => screenshot(project, name), /not found/, name);
+    // Project images: shown as an image (an SVG drawn as a PNG), downloaded as the original, and nothing outside the project or not an image.
+    const svg = await projectImage(project, "out/charts/logo.svg", false);
+    assert.equal(svg.headers.get("content-type"), "image/png");
+    assert.equal(svg.headers.get("content-security-policy"), "default-src 'none'");
+    assert.deepEqual([...Buffer.from(await svg.arrayBuffer()).subarray(1, 4)], [...Buffer.from("PNG")]);
+    const original = await projectImage(project, "out/charts/logo.svg", true);
+    assert.match(original.headers.get("content-disposition")!, /^attachment; filename\*=UTF-8''logo\.svg$/);
+    assert.match(Buffer.from(await original.arrayBuffer()).toString("utf8"), /^<svg /);
+    await assert.rejects(projectImage(project, ".modelchat/screenshots/fake.png", false), /can't be shown here/);
+    for (const name of ["../outside.png", "..\\outside.png", path.join(project, "out", "charts", "logo.svg"), "project.yml", "out/charts/missing.png", "ios.sh"]) await assert.rejects(projectImage(project, name, false), /not found/, name);
   } finally {
     if (saved === undefined) delete process.env.MODEL_CHAT_PROJECTS_DIR; else process.env.MODEL_CHAT_PROJECTS_DIR = saved;
     rmSync(root, { recursive: true, force: true });

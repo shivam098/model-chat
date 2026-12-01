@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Activity, Ban, Check, ExternalLink, FileDiff, FolderOpen, FolderPlus, Globe, LoaderCircle, RefreshCw, ShieldAlert, Square, Terminal, X } from "lucide-react";
 import type { CodeEvent } from "@/lib/contracts";
+import { ImageTile } from "./image-view";
 
 export interface CodingStatus { available: boolean; reason: string | null; via: string; remoteEnabled: boolean; twoFactorEnabled: boolean; secondFactorVerified: boolean; platform: string; projectsRoot: string | null; localUrl: string }
 export type Decision = "once" | "session" | "deny";
@@ -33,6 +34,30 @@ export function Diff({ diff }: { diff: string }) {
   const lines = diff.split(/\r?\n/);
   return <pre className="code-diff">{lines.slice(0, 2000).map((line, index) => <span key={index} className={line.startsWith("+") && !line.startsWith("+++") ? "add" : line.startsWith("-") && !line.startsWith("---") ? "del" : line.startsWith("@@") ? "hunk" : undefined}>{line || " "}{"\n"}</span>)}{lines.length > 2000 && <span className="hunk">… {lines.length - 2000} more lines</span>}</pre>;
 }
+const PROJECT_IMAGE = /\.(png|jpe?g|gif|webp|svg|bmp|dib|tiff?|avif)$/i;
+type CardImage = { key: string; name: string; src: string; download: string };
+/**
+ * Images to show on a card: ones a command created or changed in the project, an image file the model wrote, and (on older
+ * cards) Simulator screenshots saved by name in .modelchat/screenshots.
+ */
+function cardImages(event: CodeEvent): CardImage[] {
+  const list = (value: unknown) => Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+  const version = event.updatedAt || event.createdAt;
+  const project = (file: string) => {
+    const base = `/api/code/chats/${event.chatId}/image?path=${encodeURIComponent(file)}`;
+    return { key: file, name: file.split("/").pop() || file, src: `${base}&v=${version}`, download: `${base}&download=1` };
+  };
+  const legacy = list(event.data.images).map(name => {
+    const source = `/api/code/chats/${event.chatId}/screenshots/${encodeURIComponent(name)}`;
+    return { key: name, name, src: source, download: source };
+  });
+  const written = event.kind === "file" && text(event.data.status) === "done" && text(event.data.action) !== "Deleted" && PROJECT_IMAGE.test(text(event.data.path))
+    && !/^(\.\.|[\\/]|[A-Za-z]:)/.test(text(event.data.path)) ? [text(event.data.path).replace(/\\/g, "/")] : [];
+  return [...legacy, ...[...list(event.data.projectImages), ...written].map(project)];
+}
+function ImageStrip({ images }: { images: CardImage[] }) {
+  return <div className="code-shots">{images.map(image => <ImageTile key={image.key} compact src={image.src} download={image.download} name={image.name} meta={image.key !== image.name ? image.key : undefined} />)}</div>;
+}
 function ApprovalBox({ approval, deciding, onDecide }: { approval: Approval; deciding: boolean; onDecide: (id: string, decision: Decision) => void }) {
   const title = approval.kind === "command" ? "Run this command?" : approval.kind === "write" ? "Apply this file change?" : approval.kind === "url" ? "Fetch this address?" : "Read a file outside the project?";
   return <div className="approval" role="group" aria-label={title}>
@@ -56,17 +81,15 @@ export function CodeCard({ event, live, deciding, showImages = true, onDecide }:
   const asking = approval?.state === "pending" && status === "awaiting approval";
   const blocked = text(event.data.blockedReason);
   const error = text(event.data.error);
+  const images = cardImages(event);
+  const gallery = images.length > 0 && (showImages ? <ImageStrip images={images} /> : <p className="code-blocked muted">Images ({images.length}) can be viewed where coding mode is available.</p>);
   if (event.kind === "command") {
     const output = text(event.data.output);
-    const images = Array.isArray(event.data.images) ? (event.data.images as unknown[]).filter((item): item is string => typeof item === "string") : [];
     return <div className={`code-card ${asking ? "asking" : ""}`}>
       <div className="code-card-head"><Terminal size={16} aria-hidden="true" /><code className="code-command">{text(event.data.command) || "Command"}</code><Badge status={status} /></div>
       {blocked && <p className="code-blocked">{blocked}</p>}
       {asking && <ApprovalBox approval={approval!} deciding={deciding} onDecide={onDecide} />}
-      {images.length > 0 && (showImages ? <div className="code-shots">{images.map(name => {
-        const source = `/api/code/chats/${event.chatId}/screenshots/${encodeURIComponent(name)}`;
-        return <a key={name} href={source} target="_blank" rel="noopener noreferrer" title={`Open ${name}`}><img src={source} alt={`Screenshot ${name}`} loading="lazy" /></a>;
-      })}</div> : <p className="code-blocked muted">Screenshots ({images.length}) can be viewed where coding mode is available.</p>)}
+      {gallery}
       {output && <details className="code-output" open={status === "running" || status === "failed" || undefined}><summary>Output</summary><pre>{output.length > 8000 ? `…\n${output.slice(-8000)}` : output}</pre></details>}
     </div>;
   }
@@ -77,7 +100,8 @@ export function CodeCard({ event, live, deciding, showImages = true, onDecide }:
       {blocked && <p className="code-blocked">{blocked}</p>}
       {error && <p className="code-blocked">{error}</p>}
       {asking && <ApprovalBox approval={approval!} deciding={deciding} onDecide={onDecide} />}
-      {diff && <details className="code-output" open={asking || undefined}><summary>Diff</summary><Diff diff={diff} /></details>}
+      {gallery}
+      {diff && <details className="code-output" open={(asking && !images.length) || undefined}><summary>Diff</summary><Diff diff={diff} /></details>}
     </div>;
   }
   return <div className={`code-card tool ${asking ? "asking" : ""}`}>
@@ -99,7 +123,7 @@ export function CodePanel({ chatId, project, events, live, tab, appPort, remote,
   const [preview, setPreview] = useState<{ url: string; port: number } | null>(null);
   const [opening, setOpening] = useState(false);
   const [frame, setFrame] = useState(0);
-  const files = events.filter(event => event.kind === "file" && (text(event.data.diff) || text(event.data.path)));
+  const files = events.filter(event => (event.kind === "file" && (text(event.data.diff) || text(event.data.path))) || (event.kind === "command" && cardImages(event).length > 0));
   const commands = events.filter(event => event.kind === "command");
   const ports = useMemo(() => {
     const found = new Set<number>();
@@ -145,10 +169,14 @@ export function CodePanel({ chatId, project, events, live, tab, appPort, remote,
       {tabs.map(([id, label, count]) => <button key={id} type="button" role="tab" aria-selected={tab === id} onClick={() => onTab(id)}>{label}{count ? <small>{count}</small> : null}</button>)}
     </div>
     <div className="code-panel-body" role="tabpanel">
-      {tab === "changes" && (files.length ? files.slice().reverse().map(event => <section className="panel-item" key={event.id}>
-        <header><FileDiff size={16} aria-hidden="true" /><code>{text(event.data.path) || "a file"}</code><Badge status={statusOf(event, live)} /></header>
-        {text(event.data.diff) ? <Diff diff={text(event.data.diff)} /> : <p className="panel-empty">No diff was reported for this change.</p>}
-      </section>) : <p className="panel-empty">File changes in this chat appear here as diffs.</p>)}
+      {tab === "changes" && (files.length ? files.slice().reverse().map(event => {
+        const images = cardImages(event);
+        return <section className="panel-item" key={event.id}>
+          <header>{event.kind === "command" ? <Terminal size={16} aria-hidden="true" /> : <FileDiff size={16} aria-hidden="true" />}<code>{event.kind === "command" ? text(event.data.command) || "Command" : text(event.data.path) || "a file"}</code><Badge status={statusOf(event, live)} /></header>
+          {images.length > 0 && <ImageStrip images={images} />}
+          {event.kind === "file" && (text(event.data.diff) ? <Diff diff={text(event.data.diff)} /> : !images.length && <p className="panel-empty">No diff was reported for this change.</p>)}
+        </section>;
+      }) : <p className="panel-empty">File changes and images made in this chat appear here.</p>)}
       {tab === "terminal" && (commands.length ? commands.map(event => <section className="panel-item" key={event.id}>
         <header><Terminal size={16} aria-hidden="true" /><code>{text(event.data.command)}</code><Badge status={statusOf(event, live)} /></header>
         {text(event.data.output) && <pre className="terminal-output">{text(event.data.output)}</pre>}

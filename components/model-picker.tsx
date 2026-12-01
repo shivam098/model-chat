@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState, type CSSProperties } from "react";
 import { Brain, Check, ChevronDown, Eye } from "lucide-react";
 import type { Model } from "@/lib/contracts";
 import { nearestLevel, orderedLevels, THINKING_LABELS, type ThinkingLevel } from "@/lib/thinking";
@@ -16,7 +16,7 @@ export function ModelPicker({ models, value, thinking, disabled, loading, onMode
   onModel: (id: string) => void; onThinking: (level: ThinkingLevel) => void;
 }) {
   const [open, setOpen] = useState(false);
-  const [anchor, setAnchor] = useState<{ right: number; bottom: number } | null>(null);
+  const [anchor, setAnchor] = useState<{ right: number; bottom: number; maxHeight: number } | null>(null);
   const root = useRef<HTMLDivElement>(null);
   const button = useRef<HTMLButtonElement>(null);
   const menuId = useId();
@@ -26,10 +26,11 @@ export function ModelPicker({ models, value, thinking, disabled, loading, onMode
   const name = current?.name || (loading ? value || "Connecting…" : value ? `${value} (unavailable)` : "No models");
   useEffect(() => {
     if (!open) return;
-    // The message box scrolls, so the menu is fixed to the viewport just above the button.
+    // The message box scrolls, so the menu is fixed to the viewport just above the button, never taller than the room there
+    // (a phone in landscape has little). On narrow screens the stylesheet turns it into a bottom sheet instead.
     const place = () => {
       const box = button.current?.getBoundingClientRect();
-      if (box) setAnchor({ right: Math.max(8, window.innerWidth - box.right), bottom: Math.max(8, window.innerHeight - box.top + 8) });
+      if (box) setAnchor({ right: Math.max(8, window.innerWidth - box.right), bottom: Math.max(8, window.innerHeight - box.top + 8), maxHeight: Math.max(160, box.top - 16) });
     };
     place();
     const outside = (event: PointerEvent) => { if (!root.current?.contains(event.target as Node)) setOpen(false); };
@@ -50,7 +51,7 @@ export function ModelPicker({ models, value, thinking, disabled, loading, onMode
       aria-label={`Model: ${name}${level ? `, thinking ${THINKING_LABELS[level]}` : ""}`} title="Model and thinking level for the next message" onClick={() => setOpen(value => !value)}>
       <span className="model-pill-name">{name}</span>{level && <span className="model-pill-level">{SHORT[level]}</span>}<ChevronDown size={14} aria-hidden="true" />
     </button>
-    {open && <div className="model-menu" id={menuId} role="dialog" aria-label="Model and thinking" style={anchor ? { right: anchor.right, bottom: anchor.bottom } : { visibility: "hidden" }}>
+    {open && <div className="model-menu" id={menuId} role="dialog" aria-label="Model and thinking" style={anchor ? { right: anchor.right, bottom: anchor.bottom, "--menu-room": `${anchor.maxHeight}px` } as CSSProperties : { visibility: "hidden" }}>
       <div className="model-scroll">
       <fieldset className="model-list">
         <legend>Model</legend>
@@ -69,10 +70,13 @@ export function ModelPicker({ models, value, thinking, disabled, loading, onMode
       {levels.length > 0 && <fieldset className="thinking-row">
         <legend><Brain size={14} aria-hidden="true" /> Thinking</legend>
         <div className="thinking-levels">
-          {levels.map(item => <label key={item} className={item === level ? "selected" : ""} title={THINKING_LABELS[item]}>
+          {/* A tap or click applies the level and closes the menu in the same click. Closing earlier (on pointerup) let the menu
+              disappear before a phone delivered the tap's click, so the level never changed and the tap hit whatever was underneath. */}
+          {levels.map(item => <label key={item} className={item === level ? "selected" : ""} title={THINKING_LABELS[item]}
+            onClick={event => { if (event.target === event.currentTarget.querySelector("input")) return; onThinking(item); setOpen(false); }}>
             <input type="radio" name="thinking" value={item} aria-label={THINKING_LABELS[item]} checked={item === level}
               onChange={() => onThinking(item)} onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); setOpen(false); button.current?.focus(); } }} />
-            <span onPointerUp={() => setTimeout(() => setOpen(false), 0)}>{SHORT[item]}</span>
+            <span>{SHORT[item]}</span>
           </label>)}
         </div>
         <small className="thinking-hint">{level === "none" ? "No reasoning: fastest answers." : level === "max" || level === "xhigh" ? "Most reasoning: slower answers." : "Higher levels think longer before answering."}</small>

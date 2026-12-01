@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { ArrowDown, ArrowRight, ArrowUp, BookOpen, Brain, ChevronDown, ChevronLeft, ChevronRight, Code2, Eye, FileText, FolderOpen, Globe, Layers, Leaf, LoaderCircle, LogOut, Menu, MessageSquare, Mic, Moon, PanelLeft, PanelRight, Pencil, Plus, RefreshCw, Settings2, ShieldCheck, Square, SquarePen, Sun, Telescope, Trash2, Volume2, X } from "lucide-react";
+import { ArrowDown, ArrowRight, ArrowUp, BookOpen, Brain, ChevronDown, ChevronLeft, ChevronRight, Code2, Eye, FileText, FolderOpen, Globe, Layers, Leaf, LoaderCircle, LogOut, Menu, MessageSquare, Mic, Moon, PanelLeft, PanelRight, Pencil, Plus, RefreshCw, Settings2, ShieldCheck, Smartphone, Square, SquarePen, Sun, Telescope, Trash2, Volume2, X } from "lucide-react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { FILE_ACCEPT, LIMITS, type Attachment, type Chat, type ChatDetail, type Message, type Model, type StreamEvent, type WebSource } from "@/lib/contracts";
@@ -12,6 +12,7 @@ import { AdminPanel } from "./admin-panel";
 import { CodeCard, CodePanel, ProjectPicker, TwoFactorSettings, folderName, mergeCodeEvent, type CodingStatus, type Decision, type PanelTab } from "./code-mode";
 import { LampLight } from "./lamp-light";
 import { ModelPicker } from "./model-picker";
+import { ImagePlaceholder, ImageTile, isImageFile } from "./image-view";
 import { ACTIVE_RESEARCH, ResearchCard } from "./research-card";
 import { ThreadNav } from "./thread-nav";
 import { isThinkingLevel, nearestLevel, THINKING_LABELS, type ThinkingLevel } from "@/lib/thinking";
@@ -119,7 +120,7 @@ export function ChatApp() {
   const [switching, setSwitching] = useState(false);
   const [draftState, setDraftState] = useState<"saved" | "saving" | "error">("saved");
   const [booting, setBooting] = useState(true);
-  const [access, setAccess] = useState({ registrationAllowed: false, tunnelMode: false });
+  const [access, setAccess] = useState<{ registrationAllowed: boolean; tunnelMode: boolean; installAddress?: string | null }>({ registrationAllowed: false, tunnelMode: false });
   const [notice, setNotice] = useState("");
   const [chats, setChats] = useState<Chat[]>([]);
   const [detail, setDetail] = useState<ChatDetail | null>(null);
@@ -249,7 +250,7 @@ export function ChatApp() {
 
   useEffect(() => {
     let alive = true;
-    api<{ registrationAllowed: boolean; tunnelMode: boolean }>("/api/access")
+    api<{ registrationAllowed: boolean; tunnelMode: boolean; installAddress?: string | null }>("/api/access")
       .then(result => { if (alive) setAccess(result); })
       .catch(error => { if (alive) setNotice(message(error)); });
     requestJson<AccountView>("/api/account").then(result => { if (alive) applyAccount(result); })
@@ -1046,6 +1047,10 @@ export function ChatApp() {
         </ol>
         <p>All accounts use the host owner&apos;s Copilot quota. Prompts and extracted file text are sent to Copilot; availability and usage limits apply.</p>
       </div>
+      {access.installAddress && <div className="settings-section install-note"><h3><Smartphone size={16} /> Install on your phone</h3>
+        <p>Open <a href={`${access.installAddress}?install`} target="_blank" rel="noopener noreferrer">{access.installAddress.replace(/^https:\/\//, "")}?install</a> on your phone. On Android, tap <strong>Install app</strong>. On iPhone, in Safari, tap <strong>Share</strong> then <strong>Add to Home Screen</strong>.</p>
+        <p>The app opens the shareable link, which always finds where Model Chat is running now, so it keeps working when this page&apos;s address changes. It shows a small browser bar at the top, and you sign in again after each address change. Installing this page&apos;s own address wouldn&apos;t work for long, because it changes.</p>
+      </div>}
       <h3 className="demo-heading">Try a small example</h3>
       <p>Each button creates a separate chat with a ready-to-edit draft. The budget example also attaches a synthetic CSV. <strong>Nothing is sent to a model until you press Send.</strong> Your current draft is saved before switching.</p>
       {!user && <p className="demo-guidance">Sign in or create an account first to load an example.</p>}
@@ -1172,19 +1177,22 @@ export function ChatApp() {
                   </div>}
                   {streaming && busy && item.content && <div className="tool-stage" role="status">{/web/i.test(streamStage) ? <Globe size={16} className="stage-globe" aria-hidden="true" /> : <LoaderCircle className="spin" size={16} />}{streamStage}</div>}
                   {item.sources && item.sources.length > 0 && <Sources sources={item.sources} />}
-                  {files.filter(f => f.preview).map(file => {
+                  {files.filter(f => f.preview || isImageFile(f)).map(file => {
                     const source = `/api/chats/${file.chatId}/files/${file.id}/preview`;
+                    const download = `/api/chats/${file.chatId}/files/${file.id}`;
+                    const meta = `${fileKind(file.name)} · ${formatSize(file.size)}`;
+                    // Generated images show in the reply (SVG and other formats as a drawn copy); ones that can't be shown get a placeholder.
+                    if (file.preview === "image") return <ImageTile key={`preview-${file.id}`} src={source} download={download} name={file.name} meta={meta} />;
                     if (file.preview === "pdf") return <a key={`preview-${file.id}`} className="exhibit exhibit-pdf" href={source} target="_blank" rel="noopener noreferrer" aria-label={`Preview ${file.name} in a new tab`}>
                       <span className="sheet" aria-hidden="true"><span>PDF</span></span><span className="exhibit-text"><strong>{file.name}</strong><small>PDF · {formatSize(file.size)} · opens in a new tab</small></span><ArrowRight size={16} />
                     </a>;
-                    return <figure key={`preview-${file.id}`} className="exhibit">
-                      {file.preview === "image"
-                        ? <img className="generated-preview" src={source} alt={`Generated ${file.name}`} loading="lazy" />
-                        : <video className="generated-preview" src={source} controls preload="metadata" aria-label={`Generated ${file.name}`} />}
-                      <figcaption><span>{file.name}</span><span>{fileKind(file.name)} · {formatSize(file.size)}</span></figcaption>
+                    if (file.preview === "video") return <figure key={`preview-${file.id}`} className="exhibit">
+                      <video className="generated-preview" src={source} controls preload="metadata" aria-label={`Generated ${file.name}`} />
+                      <figcaption><span>{file.name}</span><span>{meta}</span></figcaption>
                     </figure>;
+                    return <ImagePlaceholder key={`preview-${file.id}`} name={file.name} download={download} meta={meta} />;
                   })}
-                  {files.length > 0 && <div className="sent-files">{files.map(sentFile)}</div>}
+                  {files.some(f => f.preview !== "image" && !isImageFile(f)) && <div className="sent-files">{files.filter(f => f.preview !== "image" && !isImageFile(f)).map(sentFile)}</div>}
                   {item.error && <div className={`message-status ${item.status}`} role="status">{item.error}</div>}
                   {item.content && !streaming && <div className="reply-actions">
                     <IconButton label={speaking === item.id ? "Stop reading" : "Read aloud"} disabled={!speechAvailable} aria-pressed={speaking === item.id} onClick={() => readAloud(item.id, item.content)}><Volume2 size={16} /></IconButton>
@@ -1309,7 +1317,7 @@ export function ChatApp() {
           <p><strong>Long chats keep working.</strong> Each request can use the chosen model&apos;s whole context window. When a chat outgrows it, older messages are summarised by the cheapest available model (one extra request), saved and reused, while the latest messages and passages that match your question go in full; those replies say &ldquo;Earlier messages summarised&rdquo;. The full history stays here. A message can be up to {LIMITS.inputCharacters.toLocaleString()} characters.</p>
           <p><strong>Find your way:</strong> the marks along the right edge are your messages. Hover for a preview, click to jump; Alt+↑ and Alt+↓ step between them and &ldquo;Latest&rdquo; returns to the end. On a phone, the list button shows them all.</p>
           <p>Replies in different chats run at the same time, so you can start a new chat while another answers. Each chat answers one message at a time. Only if this computer is short of memory does a reply wait to start; it starts by itself, and Stop cancels it.</p>
-        </div>        <div className="settings-section"><h3><Code2 size={16} /> Code runner</h3><p>{sandboxInfo?.message || "Checking the code runner..."}</p>{sandboxInfo?.ready && <><p>Ask for a PDF report, chart, GIF/MP4 animation, or Word/Excel/PowerPoint file. The model writes Python that runs in a disposable Linux sandbox on this computer (WSL). Each run has <strong>no internet or network access</strong>, cannot install packages, cannot see Windows, other chats or other users, and is deleted afterwards. Only files from this chat that the model selects are copied in.{sandboxInfo.limits && <> Limits per run: about {sandboxInfo.limits.wallSeconds} seconds, {sandboxInfo.limits.cpus} CPUs, {Math.round(sandboxInfo.limits.memoryBytes / 1024 ** 3)} GB memory, {Math.round(sandboxInfo.limits.workBytes / 1024 ** 2)} MB scratch space and {sandboxInfo.limits.outputFiles} output files; up to 8 runs per reply.</>}</p><p>Available libraries: {sandboxInfo.libraries.join(", ")}. Only the host owner can add libraries, using a command on this computer; they cannot be installed from chat.</p><p>Results are attached to the reply as downloads. PNG/JPEG/GIF/WebP images, MP4/WebM videos and PDFs also get previews; other types such as HTML or SVG are download-only. Generated code can be wrong; check important results. Runs use the host owner&apos;s Copilot quota like any message.</p></>}</div>
+        </div>        <div className="settings-section"><h3><Code2 size={16} /> Code runner</h3><p>{sandboxInfo?.message || "Checking the code runner..."}</p>{sandboxInfo?.ready && <><p>Ask for a PDF report, chart, GIF/MP4 animation, or Word/Excel/PowerPoint file. The model writes Python that runs in a disposable Linux sandbox on this computer (WSL). Each run has <strong>no internet or network access</strong>, cannot install packages, cannot see Windows, other chats or other users, and is deleted afterwards. Only files from this chat that the model selects are copied in.{sandboxInfo.limits && <> Limits per run: about {sandboxInfo.limits.wallSeconds} seconds, {sandboxInfo.limits.cpus} CPUs, {Math.round(sandboxInfo.limits.memoryBytes / 1024 ** 3)} GB memory, {Math.round(sandboxInfo.limits.workBytes / 1024 ** 2)} MB scratch space and {sandboxInfo.limits.outputFiles} output files; up to 8 runs per reply.</>}</p><p>Available libraries: {sandboxInfo.libraries.join(", ")}. Only the host owner can add libraries, using a command on this computer; they cannot be installed from chat.</p><p>Results are attached to the reply. Images (PNG, JPEG, GIF, WebP, SVG, BMP, TIFF and AVIF) appear in the conversation: tap or click one to see it full screen, and use its download button for the original file. SVG and the less common formats are shown as a drawn copy, so an SVG never runs code here. Other image types show a placeholder with a download. MP4/WebM videos play in the reply, PDFs open in a preview, and other files such as HTML or Word documents are downloads. Generated code can be wrong; check important results. Runs use the host owner&apos;s Copilot quota like any message.</p></>}</div>
       {webInfo && <div className="settings-section"><h3><Globe size={16} /> Web search</h3><p>{webInfo.enabled
         ? "On for your chats. When a question needs current information, the model can search the web and cite its sources under the reply. Searches run on GitHub's servers through the host owner's Copilot account, not from this computer. Web results can be wrong or out of date; check important facts. The model sees search results, not whole pages, so it can't fully read a link you paste."
         : `Off for this account. ${webInfo.reason ?? ""} Replies use only the model's training and what you share.`}</p>

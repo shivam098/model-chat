@@ -25,6 +25,8 @@ import { mediaStatus } from "@/lib/media";
 import { UploadStore } from "@/lib/upload-store";
 import { receiveUpload, rejectExecutableHeader, requireDiskCapacity, UPLOAD_PART_BYTES } from "@/lib/upload-io";
 import { startFileJobs } from "@/lib/file-jobs";
+import { displayImage, RENDER_MAX_BYTES, RENDERED_IMAGE_TYPES } from "@/lib/image-render";
+import { stableLinkConfig } from "@/lib/stable-link.mjs";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -54,7 +56,12 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
     const method = request.method;
     category = s[0] === "admin" ? "admin.request" : s[0] === "auth" ? "account.request" : "workspace.request";
     if (s.length === 1 && s[0] === "health" && method === "GET") return Response.json({ ok: true });
-    if (s.length === 1 && s[0] === "access" && method === "GET") return Response.json({ registrationAllowed: true, tunnelMode });
+    // The shareable GitHub Pages address, where the app can be installed on a phone (the tunnel address changes, so it can't).
+    if (s.length === 1 && s[0] === "access" && method === "GET") {
+      let installAddress: string | null = null;
+      try { installAddress = stableLinkConfig()?.address ?? null; } catch { /* Misconfigured: no install guidance. */ }
+      return Response.json({ registrationAllowed: true, tunnelMode, installAddress });
+    }
     const store = getStore();
     const uploads = new UploadStore(store);
     security = new AccessService(store);
@@ -371,6 +378,23 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
       const fileId = z.uuid().parse(s[3]);
       const file = store.attachments(user.id, chatId).find(item => item.id === fileId);
       if (!file) throw new AppError(404, "File not found.");
+      // SVG, BMP, TIFF and AVIF are shown as a PNG drawn here; the original stays the download.
+      if (file.preview === "image" && file.mimeType && RENDERED_IMAGE_TYPES.has(file.mimeType)) {
+        const original = run("file.preview", file.id, () => {
+          if (file.size > RENDER_MAX_BYTES) throw new AppError(415, "This image is too large to show here. Download it instead.");
+          return Buffer.concat([...uploads.rawChunks(file.id)]);
+        });
+        const shown = await displayImage(original, file.mimeType, `file:${file.id}:${file.size}`);
+        guard.check(ctx);
+        return new Response(new Uint8Array(shown.bytes), { headers: {
+          "Content-Type": shown.type,
+          "Content-Disposition": `inline; filename*=UTF-8''${encodeURIComponent(file.name.replace(/\.[^.]+$/, "") + ".png").replace(/'/g, "%27")}`,
+          "Content-Length": String(shown.bytes.length),
+          "Cache-Control": "private, no-store",
+          "X-Content-Type-Options": "nosniff",
+          "Cross-Origin-Resource-Policy": "same-origin",
+        } });
+      }
       return run("file.preview", file.id, () => {
         const head = Buffer.concat([...uploads.rangeChunks(file.id, 0, 15)]);
         if (!file.preview || !file.mimeType || !previewMatches(file.mimeType, head)) throw new AppError(415, "A preview is not available for this file. Download it instead.");
