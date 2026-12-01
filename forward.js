@@ -50,5 +50,37 @@
     show("loading", "Checking…");
     check();
   });
+  // A service worker makes the page installable as an app; it never caches link.json (see sw.js).
+  if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => undefined);
+  // ?install shows how to install the app here instead of forwarding. The installed app itself always forwards, even if a
+  // phone saved the ?install address.
+  const installed = matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
+  if (new URLSearchParams(location.search).has("install") && !installed) {
+    document.body.dataset.mode = "install";
+    element("install").hidden = false;
+    const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+    let prompt = null;
+    addEventListener("beforeinstallprompt", event => {
+      event.preventDefault();
+      prompt = event;
+      element("install-ready").hidden = false;
+      element("install-other").hidden = true;
+    });
+    addEventListener("appinstalled", () => {
+      element("install-ready").hidden = true;
+      element("install-done").hidden = false;
+    });
+    element("install-button").addEventListener("click", async () => {
+      if (!prompt) return;
+      const offer = prompt;
+      prompt = null;
+      await offer.prompt();
+      const { outcome } = await offer.userChoice;
+      element("install-ready").hidden = outcome === "accepted";
+    });
+    if (ios) element("install-ios").hidden = false;
+    else setTimeout(() => { if (!prompt) element("install-other").hidden = false; }, 2500);
+    return;
+  }
   check();
 })();
