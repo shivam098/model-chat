@@ -16,11 +16,19 @@ Prior assistant entries marked cancelled or error are incomplete, not finished a
 earlierConversation, when present, stands in for older turns that did not fit: summary is an app-generated summary of the first coveredMessages messages, and excerpts are verbatim passages from them chosen by relevance. They can omit details; say so when an older detail you need isn't there.
 Respect user privacy and safety. Do not disclose secrets or facilitate harmful conduct. Do not output raw HTML, remote images, or scripts.`;
 // Space kept free in every prompt budget for the optional code-runner instruction and tool schema (part of PROMPT_RESERVE_TOKENS).
-export function systemInstruction(toolInstruction?: string, webSearch = false, pageReader = false) {
-  if (!webSearch) return toolInstruction ? BASE_INSTRUCTION.replace(NO_TOOLS, toolInstruction) : BASE_INSTRUCTION;
+/**
+ * `images`: "available" adds Copilot's image tool (its instruction comes in `imageText`); "unavailable" tells the model to say
+ * plainly that image generation isn't available to the account.
+ */
+export function systemInstruction(toolInstruction?: string, webSearch = false, pageReader = false, imageText?: string) {
+  if (!webSearch) {
+    const tools = [toolInstruction, imageText].filter(Boolean).join("\n");
+    if (!tools) return BASE_INSTRUCTION;
+    return BASE_INSTRUCTION.replace(NO_TOOLS, toolInstruction ? tools : `${tools}\nYou have no other tools, file access, shell, browsing or access to other chats.`);
+  }
   // Web-enabled chats: search and cite; everything else (files, shell, other chats) stays unavailable. Deep research can also read pages in full.
   const web = pageReader ? WEB_INSTRUCTION.replace(NO_PAGE_READING, PAGE_READING) : WEB_INSTRUCTION;
-  const tools = toolInstruction ? `${toolInstruction}\n${web}` : `${web}\nYou have no other tools, file access, shell or access to other chats.`;
+  const tools = toolInstruction ? [toolInstruction, imageText, web].filter(Boolean).join("\n") : `${[imageText, web].filter(Boolean).join("\n")}\nYou have no other tools, file access, shell or access to other chats.`;
   return BASE_INSTRUCTION.replace(NO_TOOLS, tools)
     .replace("Never pretend to execute code, open a URL, or read beyond the supplied text and images.", pageReader
       ? "Never pretend to execute code or to have read a page you did not read with read_page."

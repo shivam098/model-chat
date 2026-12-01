@@ -1,4 +1,4 @@
-import { CopilotClient, type SessionConfig, type CopilotSession, type ModelInfo, type SessionEvent, type Tool } from "@github/copilot-sdk";
+import { CopilotClient, type SessionConfig, type CopilotSession, type ModelInfo, type PermissionRequest, type SessionEvent, type Tool } from "@github/copilot-sdk";
 type ReasoningEffort = NonNullable<SessionConfig["reasoningEffort"]>;
 import { mkdir, rm } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
@@ -8,6 +8,7 @@ import { AppError } from "./errors";
 import { systemInstruction } from "./context";
 import type { CodeEvent, NativeImage, WebSource } from "./contracts";
 import { WEB_SERVER, WEB_TOOL, extractSources, mergeSources } from "./web-search";
+import { IMAGE_TOOL, IMAGES_UNAVAILABLE, imageInstruction, resultImages, type GeneratedImage, type ImageAccess } from "./image-tool";
 import { nearestLevel, orderedLevels, type ThinkingLevel } from "./thinking";
 import { SDK_WAIT_MS } from "./reply-watchdog";
 import { checkTokenWithGitHub, credentialPlan, isAccountError, isolatedRuntimeEnvironment, selectStoredSignIn, tokenLogin, tokenProblem, verifyRuntimeIdentity, type CredentialPlan } from "./copilot-account";
@@ -176,19 +177,48 @@ export async function listModels(refresh = false): Promise<ModelInfo[]> {
   })().catch(error => { throw copilotError(error); }).finally(() => { catalogState.modelChatCatalogPending = undefined; });
   return catalogState.modelChatCatalogPending;
 }
-export function safeSessionConfig(model: string, directory: string, sessionId: string, tools: Tool[] = [], toolInstruction?: string, reasoningEffort?: ThinkingLevel, webSearch = false, extra: { hooks?: SessionConfig["hooks"]; pageReader?: boolean } = {}): SessionConfig {
+const imageState = globalThis as typeof globalThis & { modelChatImageAccess?: { access: ImageAccess; at: number }; modelChatImageAccessPending?: Promise<ImageAccess> };
+/** Whether Copilot's image model is available to this account, from its catalog (no image is made). Cached for 10 minutes. */
+export async function imageAccess(): Promise<ImageAccess> {
+  const cached = imageState.modelChatImageAccess;
+  if (cached && Date.now() - cached.at < 10 * 60_000) return cached.access;
+  return imageState.modelChatImageAccessPending ||= (async () => {
+    let client: CopilotClient | undefined;
+    try {
+      client = await createClient();
+      const list = await deadline(client.rpc.models.list({}), 30_000);
+      const model = list.imageModels?.find(item => item.isDefault) ?? list.imageModels?.[0];
+      const access: ImageAccess = model?.availability === "available" && model.supportedOperations.includes("generate") ? "available" : "unavailable";
+      imageState.modelChatImageAccess = { access, at: Date.now() };
+      return access;
+    } catch (error) {
+      // A catalog failure isn't a policy answer: offer the tool, and the runtime reports the real reason if it refuses.
+      console.error("[model-chat] Image model catalog unavailable:", error instanceof Error ? error.name : "Unknown");
+      return "available";
+    } finally {
+      if (client) await closeClient(client);
+      imageState.modelChatImageAccessPending = undefined;
+    }
+  })();
+}
+export function safeSessionConfig(model: string, directory: string, sessionId: string, tools: Tool[] = [], toolInstruction?: string, reasoningEffort?: ThinkingLevel, webSearch = false, extra: { hooks?: SessionConfig["hooks"]; pageReader?: boolean; images?: ImageAccess } = {}): SessionConfig {
   const allowed = new Set(tools.map(tool => tool.name));
+  const images = extra.images === "available";
   return {
     sessionId,
     model,
     clientName: "Model Chat",
     // "none" (Off) is a catalogue level the SDK's type doesn't list yet; the runtime accepts it and then returns no reasoning.
     ...(reasoningEffort ? { reasoningEffort: reasoningEffort as ReasoningEffort, ...(reasoningEffort === "none" ? {} : { reasoningSummary: "detailed" as const }) } : {}),
-    // Only app-defined tools (and, for web-enabled chats, GitHub's hosted web search) are allow-listed; every other built-in, MCP and custom tool stays excluded.
-    availableTools: [...tools.map(tool => `custom:${tool.name}`), ...(webSearch ? [`mcp:${WEB_TOOL}`] : [])],
-    excludedTools: webSearch ? (tools.length ? ["builtin:*"] : ["builtin:*", "custom:*"]) : tools.length ? ["builtin:*", "mcp:*"] : ["builtin:*", "mcp:*", "custom:*"],
+    // Only app-defined tools, GitHub's hosted web search (web-enabled chats) and Copilot's image tool (when offered) are allow-listed; every other
+    // built-in, MCP and custom tool stays excluded. With the image tool, the allow-list alone limits built-ins to that one (an exclusion of
+    // builtin:* would override it); the runtime's tool list is still checked against exactly these names before and during the turn.
+    availableTools: [...tools.map(tool => `custom:${tool.name}`), ...(webSearch ? [`mcp:${WEB_TOOL}`] : []), ...(images ? [`builtin:${IMAGE_TOOL}`] : [])],
+    excludedTools: [...(images ? [] : ["builtin:*"]), ...(webSearch ? [] : ["mcp:*"]), ...(tools.length ? [] : ["custom:*"])],
     // The runtime's built-in GitHub MCP server starts only for web-enabled chats, limited to its web search toolset; the filter above admits only web_search.
     ...(webSearch ? { githubMcpToolConfig: { additionalToolsets: ["web_search"] }, toolSearch: { enabled: false } } : {}),
+    // Images come back in the tool result (saved once, in the media folder), without a "Made with AI" label.
+    ...(images ? { imageGeneration: { enabled: true, watermark: false, saveToDisk: false } } : {}),
     tools,
     mcpServers: {},
     customAgents: [],
@@ -214,12 +244,23 @@ export function safeSessionConfig(model: string, directory: string, sessionId: s
     workingDirectory: directory,
     configDirectory: copilotHome,
     streaming: true,
-    systemMessage: { mode: "replace", content: systemInstruction(tools.length ? toolInstruction : undefined, webSearch, extra.pageReader) },
+    systemMessage: { mode: "replace", content: systemInstruction(tools.length ? toolInstruction : undefined, webSearch, extra.pageReader,
+      images ? imageInstruction(tools.some(tool => tool.name === "run_python")) : extra.images === "unavailable" ? IMAGES_UNAVAILABLE : undefined) },
     onPermissionRequest: request => (request.kind === "custom-tool" && allowed.has(request.toolName))
       || (webSearch && request.kind === "mcp" && request.serverName === WEB_SERVER && request.toolName === WEB_TOOL)
+      || (images && imagePermission(request))
       ? { kind: "approved" }
       : { kind: "reject", feedback: "Model Chat denies every built-in, filesystem, shell, URL, MCP and unknown tool request." },
   };
+}
+// The image tool's own permission check carries its tool name; requests to read or write paths, run commands or open URLs never qualify.
+const UNSAFE_PERMISSION_KINDS = new Set(["shell", "write", "read", "path", "url", "mcp", "memory", "hook", "commands", "workflow", "extension-management", "extension-env-access", "extension-permission-access"]);
+let loggedImagePermission = false;
+function imagePermission(request: PermissionRequest) {
+  const toolName = (request as { toolName?: unknown }).toolName;
+  if (toolName !== IMAGE_TOOL || UNSAFE_PERMISSION_KINDS.has(request.kind)) return false;
+  if (!loggedImagePermission) { loggedImagePermission = true; console.log(`[model-chat] Image tool permission requested (kind ${request.kind}); approved.`); }
+  return true;
 }
 export interface ReplyInput {
   model: string;
@@ -251,6 +292,12 @@ export interface ReplyInput {
   pageReader?: boolean;
   preToolUse?: (toolName: string, args: unknown) => string | null;
   onSessionEvent?: (event: SessionEvent) => void;
+  /** Copilot's image tool: "available" offers it this turn; "unavailable" has the model say plainly that it can't make images. */
+  imageGeneration?: ImageAccess;
+  /** An image the image tool made or edited (saved by the caller as a generated file of the reply). */
+  onImage?: (image: GeneratedImage) => void;
+  /** What one image-model call cost, from its usage report (AI credits; billed separately from the chat model). */
+  onImageUsage?: (usage: { credits: number | null; imageTokens: number | null; outputTokens: number | null; model: string }) => void;
 }
 export type ReplyRunner = (input: ReplyInput) => Promise<void>;
 // Without an explicit level the runtime requests no reasoning; "medium" lets models think when a question warrants it.
@@ -306,13 +353,14 @@ export function createMessageAccumulator(onDelta: (text: string) => void, onRepl
     sent = full;
   };
 }
-/** Every tool the runtime offers mid-turn must be an app tool or, for web-enabled chats, GitHub's web search; anything else stops the reply. */
+/** Every tool the runtime offers mid-turn must be an app tool, GitHub's web search (web-enabled chats) or the image tool (when offered); anything else stops the reply. */
 export function unexpectedTool(tools: { name: string; mcpServerName?: string }[], customNames: string[], webSearch: boolean) {
   return tools.find(tool => tool.mcpServerName
     ? !(webSearch && tool.mcpServerName === WEB_SERVER && tool.name === WEB_TOOL)
     : !customNames.includes(tool.name))?.name ?? null;
 }
-export const runCopilotReply: ReplyRunner = async ({ model, prompt, signal, onDelta, onReplace, images, authorize, onActivity, onProgress, tools = [], toolInstruction, reasoningEffort, onReasoning, webSearch = false, onWeb, pageReader = false, preToolUse, onSessionEvent }) => {
+export const runCopilotReply: ReplyRunner = async ({ model, prompt, signal, onDelta, onReplace, images, authorize, onActivity, onProgress, tools = [], toolInstruction, reasoningEffort, onReasoning, webSearch = false, onWeb, pageReader = false, preToolUse, onSessionEvent, imageGeneration, onImage, onImageUsage }) => {
+  const imageTool = imageGeneration === "available";
   onActivity?.();
   const sessionId = `modelchat-${randomUUID()}`;
   const directory = path.join(copilotHome, "requests", sessionId);
@@ -336,11 +384,11 @@ export const runCopilotReply: ReplyRunner = async ({ model, prompt, signal, onDe
         return reason ? { permissionDecision: "deny", permissionDecisionReason: reason } : undefined;
       },
     } : undefined;
-    session = await deadline(client.createSession(safeSessionConfig(model, directory, sessionId, tools, toolInstruction, reasoningEffort, webSearch, { hooks, pageReader })), 30_000);
+    session = await deadline(client.createSession(safeSessionConfig(model, directory, sessionId, tools, toolInstruction, reasoningEffort, webSearch, { hooks, pageReader, images: imageGeneration })), 30_000);
     signal.throwIfAborted();
     await deadline(session.rpc.tools.initializeAndValidate(), 15_000);
     const metadata = await deadline(session.rpc.tools.getCurrentMetadata(), 15_000);
-    verifyToolMetadata(metadata.tools, tools.map(tool => tool.name));
+    verifyToolMetadata(metadata.tools, [...tools.map(tool => tool.name), ...(imageTool ? [IMAGE_TOOL] : [])]);
     signal.throwIfAborted();
     authorize?.();
     // Every runtime event (reasoning, text, tool calls, usage, progress) shows the request is still alive.
@@ -367,10 +415,11 @@ export const runCopilotReply: ReplyRunner = async ({ model, prompt, signal, onDe
       attempts++;
       onProgress?.(dropped ? `Connection closed after ${dropped} min of silent thinking; retrying (attempt ${attempts})` : `Retrying the model request (attempt ${attempts})`);
     }));
-    if (webSearch) {
+    if (webSearch || imageTool) {
       // GitHub's MCP tools load when the turn starts, so the tool set is checked again then, and every tool call is checked as it starts.
-      const customNames = tools.map(tool => tool.name);
+      const customNames = [...tools.map(tool => tool.name), ...(imageTool ? [IMAGE_TOOL] : [])];
       const pending = new Set<string>();
+      const imageCalls = new Map<string, { prompt: string; edit: boolean }>();
       const hosted = new Map<number, boolean>();
       let searches = 0;
       let sources: WebSource[] = [];
@@ -380,17 +429,38 @@ export const runCopilotReply: ReplyRunner = async ({ model, prompt, signal, onDe
         void session?.abort().catch(error => console.error("[model-chat] Copilot abort failed:", error.name));
       };
       unsubscribe.push(session.on("session.tools_updated", () => {
-        void session?.rpc.tools.getCurrentMetadata().then(metadata => { const bad = unexpectedTool(metadata.tools ?? [], customNames, true); if (bad) violate(bad); })
+        void session?.rpc.tools.getCurrentMetadata().then(metadata => { const bad = unexpectedTool(metadata.tools ?? [], customNames, webSearch); if (bad) violate(bad); })
           .catch(() => violate("unverifiable tool list"));
       }));
       unsubscribe.push(session.on("tool.execution_start", event => {
         const { toolCallId, toolName, mcpServerName } = event.data;
-        if (mcpServerName === WEB_SERVER && toolName === WEB_TOOL) {
+        if (webSearch && mcpServerName === WEB_SERVER && toolName === WEB_TOOL) {
           pending.add(toolCallId); searches++;
           onProgress?.("Searching the web"); report();
-        } else if (unexpectedTool([{ name: toolName, mcpServerName }], customNames, true)) violate(toolName);
+        } else if (imageTool && !mcpServerName && toolName === IMAGE_TOOL) {
+          const args = (event.data.arguments ?? {}) as { prompt?: unknown; input_images?: unknown };
+          const edit = Array.isArray(args.input_images) && args.input_images.length > 0;
+          imageCalls.set(toolCallId, { prompt: typeof args.prompt === "string" ? args.prompt : "", edit });
+          onProgress?.(edit ? "Editing the image" : "Generating an image");
+        } else if (unexpectedTool([{ name: toolName, mcpServerName }], customNames, webSearch)) violate(toolName);
       }));
       unsubscribe.push(session.on("tool.execution_complete", event => {
+        const call = imageCalls.get(event.data.toolCallId);
+        if (call) {
+          imageCalls.delete(event.data.toolCallId);
+          const made = event.data.success ? resultImages(event.data.result) : [];
+          if (event.data.success && !made.length) console.warn("[model-chat] The image tool finished without image data; result fields:", Object.keys(event.data.result ?? {}).join(","));
+          if (!event.data.success) console.warn("[model-chat] The image tool failed:", event.data.error?.code || "no code");
+          for (const image of made) onImage?.({ ...image, prompt: call.prompt, edit: call.edit });
+          // The image model is metered separately from the chat model; its usage comes with the tool's result.
+          const usage = event.data.toolUsage;
+          if (usage) onImageUsage?.({
+            credits: usage.copilotUsage ? usage.copilotUsage.totalNanoAiu / 1e9 : null,
+            imageTokens: usage.outputTokensDetails?.imageTokens ?? null, outputTokens: usage.outputTokens ?? null, model: usage.model,
+          });
+          onProgress?.("Writing the reply");
+          return;
+        }
         if (!pending.delete(event.data.toolCallId)) return;
         if (event.data.success !== false) sources = mergeSources(sources, extractSources(event.data.result?.content));
         onProgress?.(pending.size ? "Searching the web" : "Reading web results");

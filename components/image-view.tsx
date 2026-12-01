@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Download, ExternalLink, ImageOff, X } from "lucide-react";
 
@@ -8,11 +8,11 @@ const IMAGE_NAME = /\.(png|jpe?g|gif|webp|svg|bmp|dib|tiff?|avif|heic|heif|ico|j
 /** True for files that are images, whether or not the chat can show them. */
 export const isImageFile = (file: { name: string; mimeType?: string }) => Boolean(file.mimeType?.startsWith("image/")) || IMAGE_NAME.test(file.name);
 
-/** An image that can't be shown here: what it is, and its download. */
-export function ImagePlaceholder({ name, download, meta, reason }: { name: string; download: string; meta?: string; reason?: string }) {
+/** An image that can't be shown here: what it is, and its download (or another action, such as a rescan, when there's nothing to download). */
+export function ImagePlaceholder({ name, download, meta, reason, action }: { name: string; download?: string; meta?: string; reason?: string; action?: ReactNode }) {
   return <figure className="gen-image placeholder" aria-label={`${name} (can't be shown here)`}>
     <div className="gen-image-missing"><ImageOff size={22} aria-hidden="true" /><span>{reason || "This image can't be shown here."}</span></div>
-    <figcaption><span title={name}>{name}</span>{meta && <small>{meta}</small>}<a className="gen-image-save" href={download} download={name} aria-label={`Download ${name}`} title="Download"><Download size={15} aria-hidden="true" /><span>Download</span></a></figcaption>
+    <figcaption><span title={name}>{name}</span>{meta && <small>{meta}</small>}{action}{download && <a className="gen-image-save" href={download} download={name} aria-label={`Download ${name}`} title="Download"><Download size={15} aria-hidden="true" /><span>Download</span></a>}</figcaption>
   </figure>;
 }
 

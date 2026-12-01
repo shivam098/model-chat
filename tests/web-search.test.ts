@@ -53,6 +53,37 @@ test("only web-enabled sessions get GitHub's web search, and nothing else is adm
   }
 });
 
+test("Copilot's image tool is the only built-in admitted when offered; without it, or when the account lacks it, built-ins stay excluded", () => {
+  const images = safeSessionConfig("m", "dir", "id", [], undefined, undefined, true, { images: "available" });
+  assert.deepEqual(images.availableTools, ["mcp:web_search", "builtin:image_generation"]);
+  assert.deepEqual(images.excludedTools, ["custom:*"], "builtin:* would override the allow-list entry, so the allow-list alone limits built-ins");
+  assert.deepEqual(images.imageGeneration, { enabled: true, watermark: false, saveToDisk: false }, "No watermark, and no second copy in the session folder");
+  const text = images.systemMessage!.content!;
+  assert.match(text, /make pictures with image_generation/);
+  assert.match(text, /Charts, plots and data diagrams need exact data/);
+  assert.match(text, /no other tools, file access, shell or access to other chats/);
+  assert.equal(decide(images, { kind: "custom-tool", toolName: "image_generation" } as Partial<PermissionRequest>), "approved");
+  for (const request of [{ kind: "read", toolName: "image_generation", path: "C:/Users" }, { kind: "shell", toolName: "image_generation" }, { kind: "url", toolName: "image_generation", url: "https://example.com" },
+    { kind: "custom-tool", toolName: "view" }, { kind: "custom-tool", toolName: "run_python" }]) {
+    assert.equal(decide(images, request as Partial<PermissionRequest>), "reject", JSON.stringify(request));
+  }
+  const withCode = safeSessionConfig("m", "dir", "id", [tool], "TOOL TEXT", undefined, false, { images: "available" });
+  assert.deepEqual(withCode.availableTools, ["custom:run_python", "builtin:image_generation"]);
+  assert.deepEqual(withCode.excludedTools, ["mcp:*"]);
+  assert.match(withCode.systemMessage!.content!, /TOOL TEXT\nYou can also make pictures[^\n]*Draw charts, plots, graphs, data diagrams and anything computed with run_python instead/);
+  assert.equal(unexpectedTool([{ name: "image_generation" }, { name: "run_python" }], ["run_python", "image_generation"], false), null);
+  assert.equal(unexpectedTool([{ name: "image_generation" }], ["run_python"], false), "image_generation", "Without the image tool on, its appearance stops the reply");
+
+  const off = safeSessionConfig("m", "dir", "id", [], undefined, undefined, true);
+  assert.equal("imageGeneration" in off, false);
+  assert.equal(decide(off, { kind: "custom-tool", toolName: "image_generation" } as Partial<PermissionRequest>), "reject");
+  const unavailable = safeSessionConfig("m", "dir", "id", [], undefined, undefined, true, { images: "unavailable" });
+  assert.equal("imageGeneration" in unavailable, false);
+  assert.deepEqual(unavailable.excludedTools, ["builtin:*", "custom:*"]);
+  assert.match(unavailable.systemMessage!.content!, /Image generation isn't available to this Copilot account right now/);
+  assert.equal(decide(unavailable, { kind: "custom-tool", toolName: "image_generation" } as Partial<PermissionRequest>), "reject");
+});
+
 test("web search is the superuser's own by default, never while acting, and follows the owner setting", () => {
   const db = new Database(":memory:");
   db.exec(`CREATE TABLE user(id TEXT PRIMARY KEY,name TEXT,email TEXT,appRole TEXT DEFAULT 'user');

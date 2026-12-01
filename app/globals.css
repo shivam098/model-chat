@@ -729,6 +729,10 @@ kbd{display:inline-block;padding:0 4px;border:1px solid var(--line-strong);borde
 .gen-image.placeholder figcaption{max-width:min(100%,360px)}
 .gen-image-save{display:inline-flex;align-items:center;gap:4px;margin-left:auto;font-family:var(--sans);color:var(--accent);text-decoration:none}
 .gen-image-save:hover{text-decoration:underline}
+.rescan-button{gap:6px;height:28px;padding:0 10px;color:var(--accent)}
+.gen-image figcaption .rescan-button{margin-left:auto;font-family:var(--sans)}
+.file-chip.missing{border-style:dashed;color:var(--text-3)}
+.file-chip.missing>span{color:var(--text-2)}
 .lightbox{position:fixed;inset:0;z-index:90;display:flex;flex-direction:column;background:#0b0c0b;animation:lightbox-in .15s var(--ease)}
 @keyframes lightbox-in{from{opacity:0}}
 .lightbox-bar{display:flex;align-items:center;gap:4px;padding:calc(8px + env(safe-area-inset-top)) 12px 8px;color:#ebe8e1}

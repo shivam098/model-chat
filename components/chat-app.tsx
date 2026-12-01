@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { ArrowDown, ArrowRight, ArrowUp, BookOpen, Brain, ChevronDown, ChevronLeft, ChevronRight, Code2, Eye, FileText, FolderOpen, Globe, Layers, Leaf, LoaderCircle, LogOut, Menu, MessageSquare, Mic, Moon, PanelLeft, PanelRight, Pencil, Plus, RefreshCw, Settings2, ShieldCheck, Smartphone, Square, SquarePen, Sun, Telescope, Trash2, Volume2, X } from "lucide-react";
+import { ArrowDown, ArrowRight, ArrowUp, BookOpen, Brain, ChevronDown, ChevronLeft, ChevronRight, Code2, Eye, FileText, FileX, FolderOpen, Globe, Image as ImageIcon, Layers, Leaf, LoaderCircle, LogOut, Menu, MessageSquare, Mic, Moon, PanelLeft, PanelRight, Pencil, Plus, RefreshCw, Settings2, ShieldCheck, Smartphone, Square, SquarePen, Sun, Telescope, Trash2, Volume2, X } from "lucide-react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { FILE_ACCEPT, LIMITS, type Attachment, type Chat, type ChatDetail, type Message, type Model, type StreamEvent, type WebSource } from "@/lib/contracts";
@@ -122,6 +122,7 @@ export function ChatApp() {
   const [booting, setBooting] = useState(true);
   const [access, setAccess] = useState<{ registrationAllowed: boolean; tunnelMode: boolean; installAddress?: string | null }>({ registrationAllowed: false, tunnelMode: false });
   const [notice, setNotice] = useState("");
+  const [rescanning, setRescanning] = useState(false);
   const [chats, setChats] = useState<Chat[]>([]);
   const [detail, setDetail] = useState<ChatDetail | null>(null);
   const [models, setModels] = useState<Model[]>([]);
@@ -940,6 +941,22 @@ export function ChatApp() {
       if (workspaceEpoch.current === epoch) setDetail(previous => previous?.chat.id === file.chatId ? { ...previous, attachments: previous.attachments.filter(f => f.id !== file.id) } : previous);
     } catch (error) { if (workspaceEpoch.current === epoch) report(error); }
   }
+  /** Looks for this account's files that were moved within the media folder, then refreshes this chat's attachments. */
+  async function rescanMedia(chatId: string) {
+    const epoch = workspaceEpoch.current;
+    setRescanning(true);
+    try {
+      const result = await api<{ missing: number; relinked: number }>("/api/media/rescan", { method: "POST" });
+      const latest = await api<{ attachments: Attachment[] }>(`/api/chats/${chatId}/files`);
+      if (epoch !== workspaceEpoch.current) return;
+      setDetail(previous => previous?.chat.id === chatId ? { ...previous, attachments: latest.attachments } : previous);
+      const files = (count: number) => `${count} ${count === 1 ? "file" : "files"}`;
+      setNotice(result.relinked
+        ? `Found ${files(result.relinked)} moved within the media folder.${result.missing ? ` ${files(result.missing)} still missing: put ${result.missing === 1 ? "it" : "them"} back in the media folder, then rescan.` : ""}`
+        : result.missing ? `${files(result.missing)} still missing. ${result.missing === 1 ? "It isn't" : "They aren't"} anywhere in the media folder; put ${result.missing === 1 ? "it" : "them"} back, then rescan.` : "Nothing is missing from the media folder.");
+    } catch (error) { if (epoch === workspaceEpoch.current) report(error); }
+    finally { setRescanning(false); }
+  }
   async function saveTitle(event: FormEvent) {
     event.preventDefault();
     if (!rename) return;
@@ -1043,6 +1060,7 @@ export function ChatApp() {
           <li>Attach supported documents to ask questions about them. Reopen chats or switch models without losing their saved context.</li>
           <li>Ask for a PDF, chart, GIF/MP4 animation or Word/Excel/PowerPoint file. The model runs Python in an offline, disposable sandbox on the host and attaches the results; the sandbox has no internet access and can&apos;t install software. See Account &amp; connection for its libraries and limits.</li>
           <li>Where the host owner has turned on web search (a <strong>Web</strong> chip shows in the message box), the model can search the web for current information and lists its sources under the reply. <strong>Deep research</strong> plans a research run you review, then searches, reads full pages and writes a long cited report in the background.</li>
+          <li>In those chats you can also ask for a picture (&ldquo;a cow in Paris, watercolor&rdquo;). Copilot&apos;s image model draws it right in the reply; say what to change to edit it, or attach your own photo and ask for changes.</li>
           <li>The model button sets the model and, for models that support it, how much it thinks (Off to Max).</li>
         </ol>
         <p>All accounts use the host owner&apos;s Copilot quota. Prompts and extracted file text are sent to Copilot; availability and usage limits apply.</p>
@@ -1075,7 +1093,11 @@ export function ChatApp() {
     if (next.has(id)) next.delete(id); else next.add(id);
     return next;
   });
-  const sentFile = (file: Attachment) => <span key={file.id} className="sent-file"><a className="file-chip sent" title={file.notes} href={`/api/chats/${file.chatId}/files/${file.id}`}><FileText size={16} /><span>{file.name}</span><ArrowDown size={16} /></a>
+  const rescanButton = (file: Attachment) => <button type="button" className="text-button rescan-button" disabled={rescanning} onClick={() => void rescanMedia(file.chatId)}>
+    {rescanning ? <LoaderCircle className="spin" size={14} aria-hidden="true" /> : <RefreshCw size={14} aria-hidden="true" />}<span>Rescan media folder</span></button>;
+  const sentFile = (file: Attachment) => file.missing
+    ? <span key={file.id} className="sent-file missing"><span className="file-chip sent missing" title="This file is missing from the media folder. Put it back where it was, or rescan if you moved it."><FileX size={16} /><span>{file.name}<small>Missing from the media folder</small></span></span>{rescanButton(file)}</span>
+    : <span key={file.id} className="sent-file"><a className="file-chip sent" title={file.notes} href={`/api/chats/${file.chatId}/files/${file.id}`}><FileText size={16} /><span>{file.name}</span><ArrowDown size={16} /></a>
     {file.preview === "pdf" ? <a className="icon-button" aria-label={`Open PDF preview of ${file.name}`} title="Open PDF preview" href={`/api/chats/${file.chatId}/files/${file.id}/preview`} target="_blank" rel="noopener noreferrer"><Eye size={16} /></a>
       : <IconButton label={`Preview extracted text for ${file.name}`} onClick={() => void previewFile(file)}><Eye size={16} /></IconButton>}</span>;
   const suggest = (text: string) => { setDraft(text); draftRef.current = text; setDraftState("saving"); composer.current?.focus(); };
@@ -1173,7 +1195,7 @@ export function ChatApp() {
                   {codeChat && <div className="code-cards">{(detail!.codeEvents || []).filter(event => event.messageId === item.id).map(event =>
                     <CodeCard key={event.id} event={event} live={Boolean(detail!.codeLive) || streaming} showImages={codeReady} deciding={deciding.has(String((event.data.approval as { id?: string } | undefined)?.id))} onDecide={(id, decision) => void decide(id, decision)} />)}</div>}
                   {item.research && !item.content ? null : <div className="markdown">
-                    {item.content ? <Md text={item.content} /> : streaming ? <span className="pending-reply">{busy && /web/i.test(streamStage) ? <Globe size={14} className="stage-globe" aria-hidden="true" /> : <><i /><i /><i /></>}{busy ? streamStage : "Processing attachments or generating reply"}</span> : <p className="muted">No answer was generated.</p>}
+                    {item.content ? <Md text={item.content} /> : streaming ? <span className="pending-reply">{busy && /web/i.test(streamStage) ? <Globe size={14} className="stage-globe" aria-hidden="true" /> : <><i /><i /><i /></>}{busy ? streamStage : "Processing attachments or generating reply"}</span> : files.length ? null : <p className="muted">No answer was generated.</p>}
                   </div>}
                   {streaming && busy && item.content && <div className="tool-stage" role="status">{/web/i.test(streamStage) ? <Globe size={16} className="stage-globe" aria-hidden="true" /> : <LoaderCircle className="spin" size={16} />}{streamStage}</div>}
                   {item.sources && item.sources.length > 0 && <Sources sources={item.sources} />}
@@ -1181,6 +1203,7 @@ export function ChatApp() {
                     const source = `/api/chats/${file.chatId}/files/${file.id}/preview`;
                     const download = `/api/chats/${file.chatId}/files/${file.id}`;
                     const meta = `${fileKind(file.name)} · ${formatSize(file.size)}`;
+                    if (file.missing) return <ImagePlaceholder key={`preview-${file.id}`} name={file.name} meta={meta} reason="Missing from the media folder" action={rescanButton(file)} />;
                     // Generated images show in the reply (SVG and other formats as a drawn copy); ones that can't be shown get a placeholder.
                     if (file.preview === "image") return <ImageTile key={`preview-${file.id}`} src={source} download={download} name={file.name} meta={meta} />;
                     if (file.preview === "pdf") return <a key={`preview-${file.id}`} className="exhibit exhibit-pdf" href={source} target="_blank" rel="noopener noreferrer" aria-label={`Preview ${file.name} in a new tab`}>
@@ -1226,9 +1249,10 @@ export function ChatApp() {
             const running = ["queued", "processing"].includes(status);
             return <div className={`file-chip file-job ${status}`} title={`${file.notes} ${file.characters.toLocaleString()} characters.`} key={file.id}>
               {running ? <LoaderCircle className="spin" size={16} /> : <FileText size={16} />}
-              <span>{file.name}<small>{formatSize(file.size)} · {file.processingStage || status}{file.processingProgress && running ? ` · ${Math.round(file.processingProgress * 100)}%` : ""}{file.frameCount ? ` · ${file.frameCount} frames` : ""}</small>{file.processingError && <small className="file-error">{file.processingError}</small>}</span>
+              <span>{file.name}<small>{formatSize(file.size)} · {file.missing ? "Missing from the media folder" : file.processingStage || status}{file.processingProgress && running ? ` · ${Math.round(file.processingProgress * 100)}%` : ""}{file.frameCount ? ` · ${file.frameCount} frames` : ""}</small>{file.processingError && <small className="file-error">{file.processingError}</small>}</span>
               <IconButton label={`Preview extracted text for ${file.name}`} disabled={status !== "ready"} onClick={() => void previewFile(file)}><Eye size={16} /></IconButton>
-              {file.uploadComplete !== 0 && <a className="icon-button" aria-label={`Download original ${file.name}`} href={`/api/chats/${file.chatId}/files/${file.id}`}><ArrowDown size={16} /></a>}
+              {file.uploadComplete !== 0 && !file.missing && <a className="icon-button" aria-label={`Download original ${file.name}`} href={`/api/chats/${file.chatId}/files/${file.id}`}><ArrowDown size={16} /></a>}
+              {file.missing && <IconButton label={`Rescan the media folder for ${file.name}`} disabled={rescanning} onClick={() => void rescanMedia(file.chatId)}><RefreshCw size={16} /></IconButton>}
               {(running || status === "uploading") && <IconButton label={`Cancel processing ${file.name}`} onClick={() => void controlFile(file, "cancel")}><Square size={16} /></IconButton>}
               {file.uploadComplete !== 0 && ["failed", "cancelled"].includes(status) && <IconButton label={`Retry processing ${file.name}`} onClick={() => void controlFile(file, "retry")}><RefreshCw size={16} /></IconButton>}
               <IconButton label={`Remove ${file.name}`} disabled={switching || demoLoading} onClick={() => void removeFile(file)}><X size={16} /></IconButton>
@@ -1303,7 +1327,7 @@ export function ChatApp() {
         </div>
         <p>Dark is the default. Your choice is saved in this browser only. The lamp-light effect on the sign-in and new-chat screens stays still if your device asks for reduced motion, and on phones.</p>
       </div>
-      <div className="settings-section"><h3><ShieldCheck size={16} /> {access.tunnelMode ? "Temporary remote access" : "Personal, local-only"}</h3><p>{access.tunnelMode ? "A temporary Cloudflare HTTPS tunnel is active. Anyone with the link can create an email/password account without OTP. This link uses the app's password login, not Cloudflare Access. Cloudflare relays the traffic. Stop the tunnel when finished." : "This app listens on 127.0.0.1 only. Use only the app's explicit temporary-tunnel mode for remote access; do not otherwise expose it through a proxy, LAN or the internet."} App accounts have separate histories and files, but all use the host owner&apos;s Copilot account and usage limits.</p><p>Histories and original files stay in this app&apos;s local SQLite database. Prompts, chat context, extracted file text and web searches go to GitHub Copilot when you send. These are not end-to-end encrypted; people with access to your Windows account or backups can read local data.</p><p>Models can make mistakes. Check important answers.</p></div>
+      <div className="settings-section"><h3><ShieldCheck size={16} /> {access.tunnelMode ? "Temporary remote access" : "Personal, local-only"}</h3><p>{access.tunnelMode ? "A temporary Cloudflare HTTPS tunnel is active. Anyone with the link can create an email/password account without OTP. This link uses the app's password login, not Cloudflare Access. Cloudflare relays the traffic. Stop the tunnel when finished." : "This app listens on 127.0.0.1 only. Use only the app's explicit temporary-tunnel mode for remote access; do not otherwise expose it through a proxy, LAN or the internet."} App accounts have separate histories and files, but all use the host owner&apos;s Copilot account and usage limits.</p><p>Histories stay in this app&apos;s local SQLite database, and original files (uploads and everything generated) in the host&apos;s <strong>Model Chat Media</strong> folder, one folder per chat. If the host owner moves or deletes a file there, its chat shows it as missing, with a rescan that finds moved files. Prompts, chat context, extracted file text and web searches go to GitHub Copilot when you send. These are not end-to-end encrypted; people with access to your Windows account or backups can read local data.</p><p>Models can make mistakes. Check important answers.</p></div>
       <div className="settings-section"><h3><span className={`status-dot ${connectionError ? "offline" : ""}`} /> Copilot connection</h3><p>{connectionError || `${models.length} models discovered from the Copilot SDK. Availability may differ from the desktop app and can change with your plan.`}</p><p>Already signed-in CLI credentials are reused through supported SDK authentication. If sign-in is needed, run this from the app folder:</p><code className="command">npm run copilot:login</code><button className="secondary-button" onClick={() => void refreshModels()} disabled={modelLoading}><RefreshCw size={16} /> Refresh connection</button></div>
       <div className="settings-section"><h3><FileText size={16} /> Files and model context</h3>
         <p>Select multiple supported files together, add another selection, drag files onto the composer or paste images. Three files can transfer concurrently per account, six across the app. Each shows progress and can be removed. Processing continues in the background.</p>
@@ -1323,6 +1347,8 @@ export function ChatApp() {
         : `Off for this account. ${webInfo.reason ?? ""} Replies use only the model's training and what you share.`}</p>
         {actor?.appRole === "superuser" && !acting && <p>Who can use it: {webInfo.scope === "everyone" ? "every account" : webInfo.scope === "off" ? "nobody (turned off)" : "only your own chats"}. Change it on the host with <code>npm run web:search -- owner | everyone --yes | off</code>. It is never offered while acting as another user. Each use is recorded in the audit log, without the search text.</p>}
       </div>}
+      {webInfo?.enabled && <div className="settings-section"><h3><ImageIcon size={16} /> Pictures</h3>
+        <p>Ask for a picture and the model makes it with Copilot&apos;s image model; it appears in the reply, full screen on tap or click, with a download. To change it, say what to change, or attach your own PNG, JPEG or WebP photo and ask for an edit. Charts and diagrams are still drawn by the code runner from exact data. Each picture uses the host owner&apos;s Copilot AI credits, and the Copilot plan or its organization can turn image generation off; the model then says so.</p></div>}
       {webInfo?.enabled && <div className="settings-section"><h3><Telescope size={16} /> Deep research</h3>
         <p>Turn on <strong>Deep research</strong> in the message box for one message. The model drafts a plan for you to review or edit; after you start it, it searches the web, reads full pages and writes a long report with numbered citations and a sources list. It runs on the server, so you can close the tab or open other chats and come back to the result. Stop ends it.</p>
         <p>Each run uses up to 12 searches, 10 full pages, 45 model requests and 15 minutes, with your chosen model and thinking level (the plan uses at most Medium). Searches run on GitHub&apos;s servers; <strong>full pages are downloaded by this computer</strong> from public internet addresses only, never local or private ones, without cookies or saved sign-ins. Pages that need JavaScript, PDFs and sites blocked by this computer&apos;s network protection can&apos;t be read. Start, finish and counts are audited, without search text or page contents.</p>
@@ -1335,7 +1361,7 @@ export function ChatApp() {
       <button className="secondary-button logout" onClick={() => void logout()} disabled={uploading || demoLoading}><LogOut size={16} /> Sign out{busy ? " and stop reply" : ""}</button>
     </Dialog>}
     {rename && <Dialog title="Rename conversation" onClose={() => setRename(null)}><form onSubmit={saveTitle}><label className="field-label" htmlFor="chat-title">Conversation name</label><input autoFocus id="chat-title" maxLength={80} required value={editingTitle} onChange={event => setEditingTitle(event.target.value)} /><div className="dialog-actions"><button type="button" className="secondary-button" onClick={() => setRename(null)}>Cancel</button><button className="primary-button" disabled={!editingTitle.trim()}>Save name</button></div></form></Dialog>}
-    {deleteChat && <Dialog title="Delete this conversation?" onClose={() => setDeleteChat(null)}><p><strong>{deleteChat.title}</strong> and its messages and files will be removed from this app. This cannot be undone. Existing backups are not erased.</p><div className="dialog-actions"><button className="secondary-button" onClick={() => setDeleteChat(null)}>Keep it</button><button className="danger-button" onClick={() => void confirmDelete()}>Delete conversation</button></div></Dialog>}
+    {deleteChat && <Dialog title="Delete this conversation?" onClose={() => setDeleteChat(null)}><p><strong>{deleteChat.title}</strong> and its messages will be removed from this app. This cannot be undone. Its files stay on the host, in the Model Chat Media folder under Deleted chats. Existing backups are not erased.</p><div className="dialog-actions"><button className="secondary-button" onClick={() => setDeleteChat(null)}>Keep it</button><button className="danger-button" onClick={() => void confirmDelete()}>Delete conversation</button></div></Dialog>}
     {voiceDialog && <Dialog title="A quick note about dictation" onClose={() => setVoiceDialog(false)}><p>Your browser may send audio to its speech-recognition service. Dictation is not processed locally by this app or by the selected chat model. Review and edit the transcript before sending.</p><div className="dialog-actions"><button className="secondary-button" onClick={() => setVoiceDialog(false)}>Keep typing</button><button className="primary-button" onClick={() => { setVoiceConsent(true); setVoiceDialog(false); setNotice("Dictation enabled for this sign-in. Click Dictate to start the microphone."); }}>I understand</button></div></Dialog>}
     {navigation}
     {filePreview && <Dialog title={filePreview.name} onClose={() => setFilePreview(null)}><p>{filePreview.notes}</p><pre className="extracted-text">{filePreview.text}</pre><div className="dialog-actions"><button className="secondary-button" disabled={filePreview.cursor === 0} onClick={() => void previewFile(filePreview.file, Math.max(0, filePreview.cursor - 8))}>Previous text page</button><button className="secondary-button" disabled={filePreview.nextCursor === null} onClick={() => { if (filePreview.nextCursor !== null) void previewFile(filePreview.file, filePreview.nextCursor); }}>Next text page</button></div></Dialog>}

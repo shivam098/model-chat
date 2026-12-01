@@ -5,9 +5,13 @@ import { setTimeout as delay } from "node:timers/promises";
 import sharp from "sharp";
 import JSZip from "jszip";
 import { mkdtemp, rm } from "node:fs/promises";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { Store } from "../lib/store";
+import { Store, generatedFileSummary } from "../lib/store";
+import { mediaDay } from "../lib/media-store";
+import { IMAGE_STAGE, imageFileName, previousImages, resultImages } from "../lib/image-tool";
 import { AccessService } from "../lib/access";
 import { UploadStore, fileContextExcerpt, fileTextPage } from "../lib/upload-store";
 import { FileJobQueue } from "../lib/file-jobs";
@@ -164,4 +168,152 @@ test("populated old-schema migration preserves original rows and backup manifest
     verify(originalManifest);
     verify(backup());
   } finally { db?.close(); await rm(directory, { recursive: true, force: true }); }
+});
+const read = (store: Store, relative: string) => readFileSync(store.media.absolute(relative), "utf8");
+const sha = (text: string | Buffer) => createHash("sha256").update(text).digest("hex");
+const stored = (db: Database.Database, id: string) => db.prepare("SELECT storagePath,contentHash,length(bytes) inline,(SELECT count(*) FROM app_file_chunk c WHERE c.fileId=f.id) chunks,(SELECT count(*) FROM app_upload_part p WHERE p.fileId=f.id) parts FROM app_file f WHERE id=?")
+  .get(id) as { storagePath: string; contentHash: string; inline: number; chunks: number; parts: number };
+test("each original is kept once in the media folder by account and chat, and the folder follows the chat's title", () => {
+  const { db, store, uploads, own, chat } = fixture();
+  try {
+    const day = mediaDay(chat.createdAt);
+    const id = uploads.create(own, chat.id, "notes: draft?.txt", "txt", 6);
+    uploads.append(id, 0, Buffer.from("abc")); uploads.append(id, 1, Buffer.from("def"));
+    assert.equal(store.attachments("alice", chat.id)[0].missing, undefined, "An upload in progress isn't missing");
+    uploads.enqueue(id);
+    let row = stored(db, id);
+    assert.deepEqual({ ...row, storagePath: undefined }, { storagePath: undefined, contentHash: sha("abcdef"), inline: 0, chunks: 0, parts: 0 }, "Only the media folder holds the bytes");
+    assert.equal(row.storagePath, `alice@example.test/${day} New chat/notes draft.txt`);
+    assert.equal(read(store, row.storagePath), "abcdef");
+    // The first message names the chat; its folder is renamed and the file follows.
+    store.beginTurn("alice", chat.id, "Budget review", "m", []);
+    row = stored(db, id);
+    assert.equal(row.storagePath, `alice@example.test/${day} Budget review/notes draft.txt`);
+    assert.equal(existsSync(store.media.absolute(`alice@example.test/${day} New chat`)), false);
+    store.renameChat("alice", chat.id, "Q3 / plan");
+    assert.equal(stored(db, id).storagePath, `alice@example.test/${day} Q3 plan/notes draft.txt`);
+    assert.equal(Buffer.concat([...uploads.rawChunks(id)]).toString(), "abcdef");
+    // Another chat with the same title and date gets its own folder; another account's files go under that account.
+    const twin = store.createChat("alice");
+    store.renameChat("alice", twin.id, "Q3 / plan");
+    const twinFile = store.addFile("alice", twin.id, "notes draft.txt", Buffer.from("twin"), "twin", "");
+    assert.equal(stored(db, twinFile.id).storagePath, `alice@example.test/${mediaDay(twin.createdAt)} Q3 plan (2)/notes draft.txt`);
+    const bobChat = store.createChat("bob");
+    const bobFile = store.addFile("bob", bobChat.id, "CON.txt", Buffer.from("bob"), "bob", "");
+    assert.equal(stored(db, bobFile.id).storagePath, `bob@example.test/${mediaDay(bobChat.createdAt)} New chat/_CON.txt`, "Reserved Windows names are made safe");
+    assert.throws(() => store.file("bob", chat.id, id), /not found/, "Ownership checks are unchanged");
+    // Removing an unsent upload removes its original.
+    const unsent = store.addFile("alice", chat.id, "unsent.txt", Buffer.from("x"), "x", "");
+    const unsentPath = stored(db, unsent.id).storagePath;
+    store.deleteFile("alice", chat.id, unsent.id);
+    assert.equal(existsSync(store.media.absolute(unsentPath)), false);
+  } finally { db.close(); }
+});
+test("generated files land in the chat's folder; a rerun's output with the same name replaces the earlier one", () => {
+  const { db, store, uploads, own, chat } = fixture();
+  try {
+    const turn = store.beginTurn("alice", chat.id, "Draw a cow", "m", []);
+    const output = (bytes: string) => ({ name: "cow.png", extension: "png", bytes: Buffer.from(bytes), mimeType: "image/png", text: "[Generated]", notes: "Generated" });
+    const first = uploads.storeGenerated(own, chat.id, turn.assistant.id, output("first"));
+    const second = uploads.storeGenerated(own, chat.id, turn.assistant.id, output("second"));
+    assert.deepEqual(second.replaced, [first.id]);
+    const row = stored(db, second.id);
+    assert.equal(row.storagePath, `alice@example.test/${mediaDay(chat.createdAt)} Draw a cow/cow.png`);
+    assert.equal(read(store, row.storagePath), "second");
+    assert.deepEqual(readdirSync(path.dirname(store.media.absolute(row.storagePath))), ["cow.png"]);
+    store.saveReply("alice", chat.id, turn.assistant.id, "Done", "complete");
+    assert.throws(() => uploads.storeGenerated(own, chat.id, turn.assistant.id, output("late")), /no longer active/);
+    assert.deepEqual(readdirSync(path.dirname(store.media.absolute(row.storagePath))), ["cow.png"], "A refused output leaves nothing behind");
+  } finally { db.close(); }
+});
+test("a deleted chat's files move to Deleted chats and stay listed in the index; missing files are found again by a rescan", async () => {
+  const { db, store, uploads, own, chat } = fixture();
+  try {
+    store.renameChat("alice", chat.id, "=SUM(A1) trip");
+    const kept = store.addFile("alice", chat.id, "plan.txt", Buffer.from("plan"), "plan", "");
+    const turn = store.beginTurn("alice", chat.id, "Make a chart", "m", [kept.id]);
+    uploads.storeGenerated(own, chat.id, turn.assistant.id, { name: "chart.png", extension: "png", bytes: Buffer.from("png"), mimeType: "image/png", text: "[Generated]", notes: "Generated" });
+    store.saveReply("alice", chat.id, turn.assistant.id, "Done", "complete");
+    // Moved within the folder: shown as missing, refused with a clear message, then relinked by its hash.
+    const original = stored(db, kept.id).storagePath;
+    mkdirSync(store.media.absolute("alice@example.test/sorted"), { recursive: true });
+    renameSync(store.media.absolute(original), store.media.absolute("alice@example.test/sorted/renamed.txt"));
+    assert.equal(store.attachments("alice", chat.id).find(file => file.id === kept.id)?.missing, true);
+    assert.throws(() => uploads.originalSize(kept.id), /missing from the media folder/);
+    assert.deepEqual(await store.media.rescan("bob"), { checked: 0, missing: 0, relinked: 0 }, "Another account's rescan never touches these files");
+    assert.deepEqual(await store.media.rescan("alice"), { checked: 2, missing: 0, relinked: 1 });
+    assert.equal(stored(db, kept.id).storagePath, "alice@example.test/sorted/renamed.txt");
+    assert.equal(store.attachments("alice", chat.id).find(file => file.id === kept.id)?.missing, undefined);
+    rmSync(store.media.absolute("alice@example.test/sorted/renamed.txt"));
+    assert.deepEqual(await store.media.rescan("alice"), { checked: 2, missing: 1, relinked: 0 }, "A deleted file stays missing");
+    writeFileSync(store.media.absolute("alice@example.test/sorted/renamed.txt"), "plan");
+    const chart = store.attachments("alice", chat.id).find(file => file.name === "chart.png")!;
+    const folder = path.posix.dirname(stored(db, chart.id).storagePath);
+    store.deleteChat("alice", chat.id);
+    const day = mediaDay(chat.createdAt);
+    assert.equal(existsSync(store.media.absolute(folder)), false);
+    assert.equal(read(store, `alice@example.test/Deleted chats/${day} =SUM(A1) trip/chart.png`), "png");
+    assert.equal(read(store, "alice@example.test/sorted/renamed.txt"), "plan", "Files elsewhere in the folder stay where they are");
+    assert.equal((db.prepare("SELECT count(*) n FROM app_media_deleted").get() as { n: number }).n, 2);
+    store.media.writeIndex();
+    const csv = readFileSync(path.join(store.media.root, "index.csv"), "utf8");
+    assert.match(csv, /alice@example\.test,'=SUM\(A1\) trip,\d{4}-\d\d-\d\d,Deleted chat,Generated,chart\.png,image\/png,3,/, "Formula-like titles are neutralised");
+    assert.match(csv, /Deleted chat,Uploaded,plan\.txt,text\/plain,4,[^,]+,alice@example\.test\/sorted\/renamed\.txt,/);
+    assert.match(readFileSync(path.join(store.media.root, "index.html"), "utf8"), /=SUM\(A1\) trip <em>\(deleted chat\)<\/em>/);
+  } finally { db.close(); }
+});
+test("originals saved in the database before the media folder are written out, verified and cleared", () => {
+  const { db, store, uploads, chat } = fixture();
+  try {
+    const now = Date.now();
+    db.prepare("INSERT INTO app_file(id,chatId,messageId,name,size,characters,notes,text,bytes,createdAt,mimeType) VALUES ('inline',?,NULL,'old.csv',5,0,'','',?,?,'text/csv')").run(chat.id, Buffer.from("a,b\n1"), now);
+    db.prepare("INSERT INTO app_file(id,chatId,messageId,name,size,characters,notes,text,bytes,createdAt,mimeType) VALUES ('chunked',?,NULL,'old.csv',6,0,'','',x'',?,'text/csv')").run(chat.id, now + 1);
+    db.prepare("INSERT INTO app_file_job(fileId,actorId,subjectId,sessionId,extension,status,stage,completeUpload,createdAt,updatedAt) VALUES ('chunked','alice','alice','alice-session','csv','ready','Ready',1,?,?)").run(now, now);
+    db.prepare("INSERT INTO app_file_chunk VALUES ('chunked',0,?),('chunked',1,?)").run(Buffer.from("abc"), Buffer.from("def"));
+    assert.equal(Buffer.concat([...uploads.rawChunks("chunked")]).toString(), "abcdef", "Unmigrated files still read from the database");
+    assert.equal(Buffer.concat([...uploads.rangeChunks("chunked", 2, 3)]).toString(), "cd");
+    for (const id of ["inline", "chunked"]) assert.equal(store.exportLegacy(id)?.id, id);
+    assert.equal(store.exportLegacy("inline"), null, "Already written out");
+    const inline = stored(db, "inline"), chunked = stored(db, "chunked");
+    assert.deepEqual([inline.inline, inline.chunks, chunked.inline, chunked.chunks], [0, 0, 0, 0]);
+    assert.equal(inline.storagePath, `alice@example.test/${mediaDay(chat.createdAt)} New chat/old.csv`);
+    assert.equal(chunked.storagePath, `alice@example.test/${mediaDay(chat.createdAt)} New chat/old (2).csv`);
+    assert.equal(read(store, chunked.storagePath), "abcdef");
+    assert.equal(chunked.contentHash, sha("abcdef"));
+    assert.equal(Buffer.concat([...uploads.rangeChunks("chunked", 2, 3)]).toString(), "cd");
+    // Deleting a chat writes out any original still in the database first, so its file is kept too.
+    const other = store.createChat("alice");
+    db.prepare("INSERT INTO app_file(id,chatId,messageId,name,size,characters,notes,text,bytes,createdAt,mimeType) VALUES ('legacy-deleted',?,NULL,'keep.txt',4,0,'','',?,?,'text/plain')").run(other.id, Buffer.from("keep"), now);
+    store.deleteChat("alice", other.id);
+    assert.equal(read(store, `alice@example.test/Deleted chats/${mediaDay(other.createdAt)} New chat (2)/keep.txt`), "keep");
+  } finally { db.close(); }
+});
+test("image-tool pictures are read from the tool result, named from the prompt, and attached again only for the next turn", async () => {
+  const { db, store, uploads, own, chat } = fixture();
+  try {
+    const png = await sharp({ create: { width: 8, height: 8, channels: 3, background: "#3a6" } }).png().toBuffer();
+    const data = png.toString("base64");
+    const found = resultImages({ contents: [{ type: "text", text: "Done" }, { type: "image", data, mimeType: "image/png" }], binaryResultsForLlm: [{ type: "image", data, mimeType: "image/png" }, { type: "image", data: "AAAA", mimeType: "image/svg+xml" }] });
+    assert.equal(found.length, 1, "The same picture in both lists counts once; other formats are ignored");
+    assert.deepEqual(found[0].bytes, png);
+    assert.equal(imageFileName("Create a photo of a cow in Paris, Eiffel Tower behind", 1, false), "cow-in-paris-eiffel-tower.png");
+    assert.equal(imageFileName("Now make the cow purple. Keep everything else the same.", 1, true), "cow-purple-edited.png");
+    assert.equal(imageFileName("Make the cow purple", 2, true, "image/webp"), "cow-purple-edited-2.webp");
+    assert.equal(imageFileName("!!!", 1, false), "image.png");
+    const turn = store.beginTurn("alice", chat.id, "Draw a cow in Paris", "m", []);
+    const saved = uploads.storeGenerated(own, chat.id, turn.assistant.id, { name: "cow-in-paris.png", extension: "png", bytes: png, mimeType: "image/png", text: "[Generated image]", notes: "Made with Copilot image generation.", stage: IMAGE_STAGE });
+    uploads.storeGenerated(own, chat.id, turn.assistant.id, { name: "chart.png", extension: "png", bytes: png, mimeType: "image/png", text: "[Generated]", notes: "Generated" });
+    store.saveReply("alice", chat.id, turn.assistant.id, "Here it is.", "complete");
+    const attachment = store.attachments("alice", chat.id).find(file => file.id === saved.id)!;
+    assert.equal(attachment.preview, "image");
+    assert.match(generatedFileSummary(attachment), /made with image_generation/);
+    const model = { capabilities: { supports: { vision: true }, limits: { vision: { max_prompt_images: 5, max_prompt_image_size: 3_000_000, supported_media_types: ["image/png", "image/jpeg"] } } } } as never;
+    const again = await previousImages(store, "alice", chat.id, turn.assistant.id, model, 2);
+    assert.deepEqual(again.map(image => image.displayName), ["cow-in-paris.png"], "Only the image tool's pictures are attached again, not code-runner charts");
+    assert.equal(Buffer.from(again[0].data, "base64").equals(png), true);
+    assert.deepEqual(await previousImages(store, "alice", chat.id, turn.user.id, model, 2), [], "Only the reply just before the new message counts");
+    assert.deepEqual(await previousImages(store, "alice", chat.id, turn.assistant.id, { capabilities: { supports: { vision: false }, limits: {} } } as never, 2), []);
+    const tiny = { capabilities: { supports: { vision: true }, limits: { vision: { max_prompt_images: 5, max_prompt_image_size: 10, supported_media_types: ["image/jpeg"] } } } } as never;
+    assert.deepEqual(await previousImages(store, "alice", chat.id, turn.assistant.id, tiny, 2), [], "An image that can't fit the model's limits is left out, not sent oversized");
+  } finally { db.close(); }
 });

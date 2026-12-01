@@ -1,13 +1,18 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { networkPolicy } from "./network-policy.mjs";
 
 export const dataDirectory = path.resolve(process.env.MODEL_CHAT_DATA_DIR || ".local");
+// Originals of uploaded and generated files (their only copy). The normal data folder pairs with Downloads\Model Chat Media;
+// another data folder (tests, a second copy) keeps its own media inside it, unless MODEL_CHAT_MEDIA_DIR names one.
+export const mediaDirectory = path.resolve(process.env.MODEL_CHAT_MEDIA_DIR
+  || (dataDirectory === path.resolve(".local") ? path.join(os.homedir(), "Downloads", "Model Chat Media") : path.join(dataDirectory, "media")));
 for (const name of ["public", ".next", ".next-candidate"]) {
   const webDirectory = path.resolve(name);
-  if (dataDirectory === webDirectory || dataDirectory.startsWith(webDirectory + path.sep)) {
-    throw new Error("MODEL_CHAT_DATA_DIR must be outside public/ and build directories.");
+  for (const [setting, folder] of [["MODEL_CHAT_DATA_DIR", dataDirectory], ["MODEL_CHAT_MEDIA_DIR", mediaDirectory]]) {
+    if (folder === webDirectory || folder.startsWith(webDirectory + path.sep)) throw new Error(`${setting} must be outside public/ and build directories.`);
   }
 }
 export const { origin, localOrigin, tunnelMode } = networkPolicy(process.env.PORT || 3210, process.env.MODEL_CHAT_TUNNEL_ORIGIN);

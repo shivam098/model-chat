@@ -28,6 +28,7 @@
     "test:media": "tsx --test tests/media.integration.ts",
     "admin:role": "tsx scripts/account-role.ts",
     "backup": "node scripts/backup-db.mjs",
+    "media:migrate": "tsx scripts/migrate-media.ts",
     "check:copilot": "tsx scripts/check-copilot.ts",
     "test:copilot-account": "tsx --test tests/copilot-account.integration.ts",
     "copilot:login": "node scripts/copilot-login.mjs",

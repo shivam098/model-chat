@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { createHash } from "node:crypto";
 import { authFor } from "@/lib/auth";
 import { getStore } from "@/lib/store";
 import { AccessService, type AccessContext } from "@/lib/access";
@@ -6,7 +7,8 @@ import { AppError, errorResponse } from "@/lib/errors";
 import { assertLocalRequest, readBytes, readJson, requireAccess } from "@/lib/http";
 import { LIMITS, MESSAGE_BODY_BYTES } from "@/lib/contracts";
 import { validateFileName } from "@/lib/files";
-import { listModels, modelLevels, replyReasoningEffort, runCopilotReply, type ReplyRunner } from "@/lib/copilot";
+import { imageAccess, listModels, modelLevels, replyReasoningEffort, runCopilotReply, type ReplyRunner } from "@/lib/copilot";
+import { IMAGE_EXTENSIONS, IMAGE_STAGE, imageFileName } from "@/lib/image-tool";
 import { prepareImageTurn } from "@/lib/image-turn";
 import { chooseSummaryModel } from "@/lib/condense";
 import { codeToolInstruction, createCodeTool, previewMatches } from "@/lib/code-tool";
@@ -118,6 +120,11 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
     }
     if (s.length === 1 && s[0] === "media-status" && method === "GET") {
       return Response.json(run("media.status", null, () => mediaStatus()));
+    }
+    // Finds this account's files that were moved within the media folder, by their SHA-256.
+    if (s.length === 2 && s[0] === "media" && s[1] === "rescan" && method === "POST") {
+      run("media.rescan", user.id, () => undefined);
+      return Response.json(await store.media.rescan(user.id));
     }
     if (s.length === 1 && s[0] === "sandbox-status" && method === "GET") {
       return Response.json(run("sandbox.status", null, () => sandboxStatus()));
@@ -276,19 +283,47 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
       const sandbox = sandboxConfig();
       // Decided on the server for this turn: the owner's own chats by default, never while acting as another user.
       const web = webSearchStatus(ctx, guard).enabled;
+      // Copilot's image tool follows the web search setting; the account's catalog says whether its image model is available.
+      const imageGeneration = web ? await imageAccess() : undefined;
+      guard.check(ctx);
       const base: ReplyRunner = sandbox ? input => turn.runner({
         ...input,
-        toolInstruction: codeToolInstruction(sandbox, Boolean(input.webSearch)),
+        toolInstruction: codeToolInstruction(sandbox, Boolean(input.webSearch), input.imageGeneration === "available"),
         tools: [createCodeTool({
           store, access: ctx, chatId, assistantMessageId: input.assistantMessageId!, signal: input.signal,
           authorize: () => { guard.check(ctx); }, onProgress: input.onProgress, onActivity: input.onActivity, onAttachments: input.onAttachments,
           audit: (action, objectId, outcome, reason) => guard.record(ctx, action, objectId, outcome, reason, true),
         })],
       }) : turn.runner;
-      const runner: ReplyRunner = !web ? base : async input => {
+      const imaging: ReplyRunner = !imageGeneration ? base : input => {
+        let made = 0;
+        return base({
+          ...input, imageGeneration,
+          onImage: image => {
+            made++;
+            try {
+              guard.check(ctx);
+              // Named after what the user asked for (the model's own prompt to the image tool is a long description).
+              const name = imageFileName(body.content || image.prompt, made, image.edit, image.mimeType);
+              const saved = uploads.storeGenerated(ctx, chatId, input.assistantMessageId!, {
+                name, extension: IMAGE_EXTENSIONS[image.mimeType] ?? "png", bytes: image.bytes, mimeType: image.mimeType, text: "[Generated image]",
+                notes: `${image.edit ? "Edited" : "Made"} with Copilot image generation.`, stage: IMAGE_STAGE,
+              });
+              // Audited without the prompt or pixels: who, which chat's file, and whether it was a new image or an edit.
+              guard.record(ctx, "image.generate", saved.id, "allowed", image.edit ? "edited" : "generated", true);
+              input.onAttachments?.();
+            } catch (error) {
+              guard.record(ctx, "image.generate", chatId, "error", error instanceof AppError ? `http_${error.status}` : "not_saved", true);
+              console.error("[model-chat] A generated image wasn't saved:", error instanceof Error ? error.message : "Unknown");
+            }
+          },
+          onImageUsage: usage => guard.record(ctx, "image.usage", chatId, "allowed", `${usage.model} · ${usage.credits === null ? "cost not reported" : `${usage.credits} AI credits`}${usage.imageTokens !== null ? ` · ${usage.imageTokens} image tokens` : ""}${usage.outputTokens !== null ? ` · ${usage.outputTokens} output tokens` : ""}`, true),
+        });
+      };
+      const runner: ReplyRunner = !web ? imaging : async input => {
         let searches = 0;
         try {
-          await base({ ...input, webSearch: true, onWeb: update => { searches = update.searches; input.onWeb?.(update); } });
+          await imaging({ ...input, webSearch: true, onWeb: update => { searches = update.searches; input.onWeb?.(update); } });
         } finally {
           // Audited without query text: actor, subject, chat and how many searches the reply made.
           if (searches) guard.record(ctx, "web.search", chatId, "allowed", `${searches} search${searches === 1 ? "" : "es"}`, true);
@@ -352,9 +387,9 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
       return Response.json({ attachment: store.attachments(user.id, chatId).find(file => file.id === fileId) }, { status: 202 });
     }
     if (s.length === 4 && s[2] === "files") {
-      const file = store.file(user.id, chatId, s[3]);
+      const file = store.fileMeta(user.id, chatId, s[3]);
       if (method === "GET") return run("file.download", file.id, () => {
-        if (uploads.job(file.id)?.completeUpload === 0) throw new AppError(409, "The original upload is incomplete.");
+        const size = uploads.originalSize(file.id);
         const original = uploads.rawChunks(file.id);
         return new Response(new ReadableStream<Uint8Array>({
           pull(controller) {
@@ -365,7 +400,7 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
         }), { headers: {
         "Content-Type": "application/octet-stream",
         "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(file.name).replace(/'/g, "%27")}`,
-        "Content-Length": String(file.size),
+        "Content-Length": String(size),
         "X-Content-Type-Options": "nosniff",
       } });
       });
@@ -381,10 +416,10 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
       // SVG, BMP, TIFF and AVIF are shown as a PNG drawn here; the original stays the download.
       if (file.preview === "image" && file.mimeType && RENDERED_IMAGE_TYPES.has(file.mimeType)) {
         const original = run("file.preview", file.id, () => {
-          if (file.size > RENDER_MAX_BYTES) throw new AppError(415, "This image is too large to show here. Download it instead.");
+          if (uploads.originalSize(file.id) > RENDER_MAX_BYTES) throw new AppError(415, "This image is too large to show here. Download it instead.");
           return Buffer.concat([...uploads.rawChunks(file.id)]);
         });
-        const shown = await displayImage(original, file.mimeType, `file:${file.id}:${file.size}`);
+        const shown = await displayImage(original, file.mimeType, `file:${file.id}:${original.length}:${createHash("sha256").update(original).digest("hex").slice(0, 16)}`);
         guard.check(ctx);
         return new Response(new Uint8Array(shown.bytes), { headers: {
           "Content-Type": shown.type,
@@ -396,18 +431,19 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
         } });
       }
       return run("file.preview", file.id, () => {
+        const total = uploads.originalSize(file.id);
         const head = Buffer.concat([...uploads.rangeChunks(file.id, 0, 15)]);
         if (!file.preview || !file.mimeType || !previewMatches(file.mimeType, head)) throw new AppError(415, "A preview is not available for this file. Download it instead.");
-        let start = 0, end = file.size - 1, status = 200;
+        let start = 0, end = total - 1, status = 200;
         const range = request.headers.get("range");
         if (range) {
           const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
           if (match && (match[1] || match[2])) {
-            start = match[1] ? Number(match[1]) : Math.max(0, file.size - Number(match[2]));
-            end = match[1] && match[2] ? Math.min(Number(match[2]), file.size - 1) : file.size - 1;
+            start = match[1] ? Number(match[1]) : Math.max(0, total - Number(match[2]));
+            end = match[1] && match[2] ? Math.min(Number(match[2]), total - 1) : total - 1;
           }
-          if (!match || !Number.isSafeInteger(start) || start > end || start >= file.size) {
-            return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${file.size}` } });
+          if (!match || !Number.isSafeInteger(start) || start > end || start >= total) {
+            return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${total}` } });
           }
           status = 206;
         }
@@ -423,7 +459,7 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
           "Content-Disposition": `inline; filename*=UTF-8''${encodeURIComponent(file.name).replace(/'/g, "%27")}`,
           "Content-Length": String(end - start + 1),
           "Accept-Ranges": "bytes",
-          ...(status === 206 ? { "Content-Range": `bytes ${start}-${end}/${file.size}` } : {}),
+          ...(status === 206 ? { "Content-Range": `bytes ${start}-${end}/${total}` } : {}),
           "X-Content-Type-Options": "nosniff",
           "Cross-Origin-Resource-Policy": "same-origin",
         } });

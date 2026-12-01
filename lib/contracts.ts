@@ -108,7 +108,11 @@ export interface Attachment {
   /** Later versions of the message that carried this attachment over when it was edited. */
   linkedMessageIds?: string[];
   preview?: "image" | "video" | "pdf" | null;
+  /** The original is no longer at its place in the media folder (moved, renamed or deleted there). */
+  missing?: boolean;
 }
+/** The processing stage recorded on pictures made by Copilot's image tool; it marks them for later edits. */
+export const IMAGE_STAGE = "Created with Copilot image generation";
 /** Generated files shown in the chat. Images other than PNG/JPEG/GIF/WebP are drawn as a PNG for display (lib/image-render.ts). */
 export const PREVIEW_TYPES: Record<string, "image" | "video" | "pdf"> = {
   "image/png": "image", "image/jpeg": "image", "image/gif": "image", "image/webp": "image",

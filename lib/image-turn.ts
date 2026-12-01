@@ -6,6 +6,7 @@ import { analysisExcerpt, buildPrompt, estimateTokens, fileByteCap, modelPromptL
 import { replyReasoningEffort, type ReplyInput, type ReplyRunner } from "./copilot";
 import { condenseHistory, condenseNote, planHistory, type HistoryPlan } from "./condense";
 import { nativeImages } from "./native-images";
+import { previousImages } from "./image-tool";
 import { GENERATED_CONTEXT_FILES, generatedFileSummary, type FileScope, type Store } from "./store";
 
 type AnalysisAudit = (imageId: string, outcome: "allowed" | "denied" | "error", reason: string) => void;
@@ -148,7 +149,7 @@ Return only JSON matching {"images":[{"id":"exact supplied image id","analysis":
       const analysisPrompt = buildPrompt([], batch.map(source => ({ id: source.id, name: source.name, text: "Supplied image pixels; use this exact id in the JSON response." })), task, tokens - images.length * 4096);
       try {
         for (const source of batch) audit?.(source.id, "allowed", "request_started");
-        const result = await collectAnalysis(runner, { ...input, tools: undefined, toolInstruction: undefined, webSearch: undefined, onWeb: undefined, prompt: analysisPrompt, images });
+        const result = await collectAnalysis(runner, { ...input, tools: undefined, toolInstruction: undefined, webSearch: undefined, onWeb: undefined, imageGeneration: undefined, onImage: undefined, onImageUsage: undefined, prompt: analysisPrompt, images });
         if (result.length !== batch.length || new Set(result.map(item => item.id)).size !== batch.length || result.some(item => !batch.some(source => source.id === item.id))) {
           throw new AppError(502, "Copilot did not analyze every requested image. All attachments are saved, but no combined answer was generated.");
         }
@@ -173,7 +174,10 @@ Return only JSON matching {"images":[{"id":"exact supplied image id","analysis":
     if (note) { input.onContext?.(note); input.onProgress?.(stage); }
     input.signal.throwIfAborted(); input.authorize?.();
     const images = nativeImages(direct.map(source => store.imageFile(userId, chatId, source)), model);
-    await runner({ ...input, prompt: finalText, images, reasoningEffort: input.reasoningEffort ?? replyReasoningEffort(model, thinking) });
+    // With Copilot's image tool, pictures it made in the previous reply are attached again so "make it darker" can edit them.
+    const previousReply = messages.at(-1)?.role === "assistant" ? messages.at(-1)!.id : undefined;
+    const previous = input.imageGeneration === "available" ? await previousImages(store, userId, chatId, previousReply, model, Math.min(2, maximum - images.length)) : [];
+    await runner({ ...input, prompt: finalText, images: [...images, ...previous], reasoningEffort: input.reasoningEffort ?? replyReasoningEffort(model, thinking) });
   };
   return { prompt, runner: planned, additionalRequests: batches.length, finalPrompt, edit };
 }

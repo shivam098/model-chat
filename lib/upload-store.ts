@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import type { AccessContext } from "./access";
 import type { Store } from "./store";
 import { AppError } from "./errors";
+import { legacyBytes } from "./media-store";
 import { rejectExecutableHeader } from "./upload-io";
 
 export type FileJobStatus = "uploading" | "queued" | "processing" | "ready" | "failed" | "cancelled";
@@ -56,22 +57,29 @@ export class UploadStore {
     const id = randomUUID();
     const now = Date.now();
     this.store.db.transaction(() => {
-      this.store.db.prepare("INSERT INTO app_file(id,chatId,messageId,name,size,characters,notes,text,bytes,createdAt,mimeType) VALUES (?,?,NULL,?,0,0,'Uploading','',?,?,'application/octet-stream')")
-        .run(id, chatId, name, Buffer.alloc(0), now);
+      this.store.db.prepare("INSERT INTO app_file(id,chatId,messageId,name,size,characters,notes,text,bytes,createdAt,mimeType) VALUES (?,?,NULL,?,0,0,'Uploading','',x'',?,'application/octet-stream')")
+        .run(id, chatId, name, now);
       this.store.db.prepare("INSERT INTO app_file_job(fileId,actorId,subjectId,sessionId,delegationId,extension,status,stage,createdAt,updatedAt,expectedSize) VALUES (?,?,?,?,?,?,'uploading','Receiving upload',?,?,?)")
         .run(id, context.actor.id, context.subject.id, context.sessionId, context.delegationId, extension, now, now, expectedSize);
     })();
+    try { this.store.media.beginUpload(id); }
+    catch (error) {
+      this.store.db.prepare("DELETE FROM app_file WHERE id=?").run(id);
+      throw error;
+    }
     return id;
   }
+  /** Writes one part of an upload into its file in the media folder. A repeated part must match the bytes already received. */
   append(fileId: string, position: number, bytes: Buffer) {
-    this.store.db.transaction(() => {
+    const media = this.store.media;
+    const added = this.store.db.transaction(() => {
       const job = this.job(fileId);
       if (!job || job.status !== "uploading") throw new AppError(409, "This upload is no longer active.");
-      const count = (this.store.db.prepare("SELECT count(*) count FROM app_file_chunk WHERE fileId=?").get(fileId) as { count: number }).count;
+      const count = (this.store.db.prepare("SELECT count(*) count FROM app_upload_part WHERE fileId=?").get(fileId) as { count: number }).count;
       if (position < count) {
-        const existing = this.store.db.prepare("SELECT bytes FROM app_file_chunk WHERE fileId=? AND position=?").get(fileId, position) as { bytes: Buffer };
-        if (!existing.bytes.equals(bytes)) throw new AppError(409, "The repeated upload part does not match.");
-        return;
+        const existing = this.store.db.prepare("SELECT start,size FROM app_upload_part WHERE fileId=? AND position=?").get(fileId, position) as { start: number; size: number };
+        if (existing.size !== bytes.length || !media.readPart(fileId, existing.start, existing.size).equals(bytes)) throw new AppError(409, "The repeated upload part does not match.");
+        return false;
       }
       if (position !== count) throw new AppError(409, "Upload parts must arrive in order.");
       if (!bytes.length) throw new AppError(400, "Upload parts cannot be empty.");
@@ -79,21 +87,36 @@ export class UploadStore {
       const total = size + bytes.length;
       if (!Number.isSafeInteger(total)) throw new AppError(400, "The file length exceeds this platform's addressable range.");
       if (job.expectedSize && total > job.expectedSize) throw new AppError(400, "The upload exceeds its declared length.");
-      this.store.db.prepare("INSERT INTO app_file_chunk VALUES (?,?,?)").run(fileId, position, bytes);
+      media.writePart(fileId, size, bytes);
+      this.store.db.prepare("INSERT INTO app_upload_part(fileId,position,start,size) VALUES (?,?,?,?)").run(fileId, position, size, bytes.length);
       this.store.db.prepare("UPDATE app_file SET size=? WHERE id=?").run(total, fileId);
       this.store.db.prepare("UPDATE app_file_job SET updatedAt=? WHERE fileId=?").run(Date.now(), fileId);
+      return true;
     })();
+    if (added) media.hashPart(fileId, bytes);
   }
+  /** A complete upload moves into its chat's folder in the media folder and is queued for processing. */
   enqueue(fileId: string) {
     const job = this.job(fileId);
-    const file = this.store.db.prepare("SELECT size FROM app_file WHERE id=?").get(fileId) as { size: number } | undefined;
+    const file = this.store.db.prepare("SELECT size,chatId,name FROM app_file WHERE id=?").get(fileId) as { size: number; chatId: string; name: string } | undefined;
     if (!job || !file?.size || (job.expectedSize && file.size !== job.expectedSize)) throw new AppError(400, "The upload is empty or incomplete.");
     if (job.completeUpload) return;
-    const prefix = this.store.db.prepare("SELECT substr(bytes,1,32) bytes FROM app_file_chunk WHERE fileId=? ORDER BY position LIMIT 32").all(fileId) as { bytes: Buffer }[];
-    rejectExecutableHeader(Buffer.concat(prefix.map(row => row.bytes)).subarray(0, 32));
-    const result = this.store.db.prepare("UPDATE app_file_job SET status='queued',stage='Queued for background processing',completeUpload=1,updatedAt=? WHERE fileId=? AND status='uploading'")
-      .run(Date.now(), fileId);
-    if (!result.changes) throw new AppError(409, "The upload could not be queued.");
+    if (job.status !== "uploading") throw new AppError(409, "The upload could not be queued.");
+    rejectExecutableHeader(this.store.media.readPart(fileId, 0, Math.min(32, file.size)));
+    const placed = this.store.media.finishUpload(fileId, file.chatId, file.name, file.size);
+    try {
+      this.store.db.transaction(() => {
+        const result = this.store.db.prepare("UPDATE app_file_job SET status='queued',stage='Queued for background processing',completeUpload=1,updatedAt=? WHERE fileId=? AND status='uploading'")
+          .run(Date.now(), fileId);
+        if (!result.changes) throw new AppError(409, "The upload could not be queued.");
+        this.store.db.prepare("UPDATE app_file SET storagePath=?,contentHash=? WHERE id=?").run(placed.path, placed.sha256, fileId);
+        this.store.db.prepare("DELETE FROM app_upload_part WHERE fileId=?").run(fileId);
+      })();
+    } catch (error) {
+      this.store.media.unplaceUpload(fileId, placed.path);
+      throw error;
+    }
+    this.store.media.scheduleIndex();
   }
   assertUploader(context: AccessContext, fileId: string) {
     const job = this.job(fileId);
@@ -102,7 +125,10 @@ export class UploadStore {
   }
   discardIncomplete(fileId: string) {
     const job = this.job(fileId);
-    if (job?.status === "uploading") this.store.db.prepare("DELETE FROM app_file WHERE id=?").run(fileId);
+    if (job?.status === "uploading") {
+      this.store.db.prepare("DELETE FROM app_file WHERE id=?").run(fileId);
+      this.store.media.dropUpload(fileId);
+    }
   }
   authorize(job: FileJob) {
     const owner = this.store.db.prepare("SELECT id,appRole FROM user WHERE id=?").get(job.subjectId) as { id: string; appRole: string } | undefined;
@@ -126,6 +152,8 @@ export class UploadStore {
       this.store.db.prepare("UPDATE app_file_job SET status='failed',stage='Upload interrupted',error='The upload did not finish. Remove this entry and upload the original again.',updatedAt=? WHERE status='uploading'").run(Date.now());
       this.store.db.prepare("UPDATE app_file_job SET status='queued',stage='Queued after restart',lease=NULL,updatedAt=? WHERE status='processing'").run(Date.now());
     })();
+    try { this.store.media.sweepIncoming(); }
+    catch (error) { console.error("[model-chat] Media folder cleanup skipped:", error instanceof Error ? error.name : "Unknown"); }
   }
   claim(media: boolean) {
     return this.store.db.transaction(() => {
@@ -172,22 +200,26 @@ export class UploadStore {
       .run(Date.now(), fileId);
     if (!result.changes) throw new AppError(409, "This file is not waiting or processing.");
   }
+  private storagePath(fileId: string) {
+    const row = this.store.db.prepare("SELECT storagePath FROM app_file WHERE id=?").get(fileId) as { storagePath: string | null } | undefined;
+    if (!row) throw new AppError(404, "File not found.");
+    return row.storagePath;
+  }
+  /** The original's current size: from the media folder (it may have been edited there), or the record for older files. */
+  originalSize(fileId: string) {
+    const stored = this.storagePath(fileId);
+    if (stored) return this.store.media.size(stored);
+    if (this.job(fileId)?.completeUpload === 0) throw new AppError(409, "The original upload is incomplete.");
+    return (this.store.db.prepare("SELECT size FROM app_file WHERE id=?").get(fileId) as { size: number }).size;
+  }
   *rawChunks(fileId: string) {
-    const job = this.job(fileId);
-    if (!job) {
-      const row = this.store.db.prepare("SELECT bytes FROM app_file WHERE id=?").get(fileId) as { bytes: Buffer } | undefined;
-      if (!row) throw new AppError(404, "File not found.");
-      yield row.bytes;
-      return;
-    }
-    if (!job.completeUpload) throw new AppError(409, "The original upload is incomplete.");
-    for (let position = 0; ; position++) {
-      const row = this.store.db.prepare("SELECT bytes FROM app_file_chunk WHERE fileId=? AND position=?").get(fileId, position) as { bytes: Buffer } | undefined;
-      if (!row) break;
-      yield row.bytes;
-    }
+    const stored = this.storagePath(fileId);
+    if (stored) { yield* this.store.media.read(stored); return; }
+    yield* legacyBytes(this.store.db, fileId);
   }
   *rangeChunks(fileId: string, start: number, end: number) {
+    const stored = this.storagePath(fileId);
+    if (stored) { yield* this.store.media.read(stored, start, end); return; }
     const job = this.job(fileId);
     if (job && !job.completeUpload) throw new AppError(409, "The original upload is incomplete.");
     const rows = job
@@ -204,27 +236,40 @@ export class UploadStore {
       yield bytes.subarray(Math.max(0, start - first), Math.min(row.size, end - first + 1));
     }
   }
+  /** Saves a generated file (code runner, image tool) as an original in the chat's media folder, attached to the streaming reply. */
   storeGenerated(context: Pick<AccessContext, "actor" | "subject" | "sessionId" | "delegationId">, chatId: string, messageId: string,
-    output: { name: string; extension: string; bytes: Buffer; mimeType: string; text: string; notes: string }) {
-    return this.store.db.transaction(() => {
+    output: { name: string; extension: string; bytes: Buffer; mimeType: string; text: string; notes: string; stage?: string }) {
+    const db = this.store.db, media = this.store.media;
+    const active = () => {
       this.store.chat(context.subject.id, chatId);
-      const reply = this.store.db.prepare("SELECT id FROM app_message WHERE id=? AND chatId=? AND role='assistant' AND status='streaming'").get(messageId, chatId);
-      if (!reply) throw new AppError(409, "This reply is no longer active, so generated files were not saved.");
-      const id = randomUUID();
-      const now = Date.now();
-      // A later run in the same reply supersedes an earlier output with the same name instead of duplicating it.
-      const replaced = (this.store.db.prepare("SELECT id FROM app_file WHERE chatId=? AND messageId=? AND name=?").all(chatId, messageId, output.name) as { id: string }[]).map(row => row.id);
-      for (const old of replaced) this.store.db.prepare("DELETE FROM app_file WHERE id=? AND chatId=? AND messageId=?").run(old, chatId, messageId);
-      this.store.db.prepare("INSERT INTO app_file(id,chatId,messageId,name,size,characters,notes,text,bytes,createdAt,mimeType) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
-        .run(id, chatId, messageId, output.name, output.bytes.length, output.text.length, output.notes, output.text, Buffer.alloc(0), now, output.mimeType);
-      const insert = this.store.db.prepare("INSERT INTO app_file_chunk VALUES (?,?,?)");
-      for (let offset = 0, position = 0; offset < output.bytes.length || position === 0; offset += 4 * 1024 * 1024, position++) {
-        insert.run(id, position, output.bytes.subarray(offset, offset + 4 * 1024 * 1024));
+      if (!db.prepare("SELECT id FROM app_message WHERE id=? AND chatId=? AND role='assistant' AND status='streaming'").get(messageId, chatId)) {
+        throw new AppError(409, "This reply is no longer active, so generated files were not saved.");
       }
-      this.store.db.prepare("INSERT INTO app_file_job(fileId,actorId,subjectId,sessionId,delegationId,extension,status,stage,progress,completeUpload,attempts,expectedSize,createdAt,updatedAt) VALUES (?,?,?,?,?,?,'ready','Generated by the code runner',1,1,0,?,?,?)")
-        .run(id, context.actor.id, context.subject.id, context.sessionId, context.delegationId, output.extension, output.bytes.length, now, now);
-      return { id, replaced };
-    })();
+    };
+    active();
+    // A later run in the same reply supersedes an earlier output with the same name instead of duplicating it.
+    const replaced = db.prepare("SELECT id,storagePath FROM app_file WHERE chatId=? AND messageId=? AND name=?").all(chatId, messageId, output.name) as { id: string; storagePath: string | null }[];
+    const reuse = replaced.flatMap(row => row.storagePath ? [row.storagePath] : []);
+    const saved = media.save(chatId, output.name, output.bytes, reuse);
+    const overwrote = reuse.some(item => item.toLowerCase() === saved.path.toLowerCase());
+    const id = randomUUID();
+    try {
+      db.transaction(() => {
+        active();
+        const now = Date.now();
+        for (const old of replaced) db.prepare("DELETE FROM app_file WHERE id=? AND chatId=? AND messageId=?").run(old.id, chatId, messageId);
+        db.prepare("INSERT INTO app_file(id,chatId,messageId,name,size,characters,notes,text,bytes,createdAt,mimeType,storagePath,contentHash) VALUES (?,?,?,?,?,?,?,?,x'',?,?,?,?)")
+          .run(id, chatId, messageId, output.name, output.bytes.length, output.text.length, output.notes, output.text, now, output.mimeType, saved.path, saved.sha256);
+        db.prepare("INSERT INTO app_file_job(fileId,actorId,subjectId,sessionId,delegationId,extension,status,stage,progress,completeUpload,attempts,expectedSize,createdAt,updatedAt) VALUES (?,?,?,?,?,?,'ready',?,1,1,0,?,?,?)")
+          .run(id, context.actor.id, context.subject.id, context.sessionId, context.delegationId, output.extension, output.stage || "Generated by the code runner", output.bytes.length, now, now);
+      })();
+    } catch (error) {
+      if (!overwrote) media.remove(saved.path);
+      throw error;
+    }
+    for (const old of reuse) if (old.toLowerCase() !== saved.path.toLowerCase()) media.remove(old);
+    media.scheduleIndex();
+    return { id, replaced: replaced.map(row => row.id) };
   }
 }
 

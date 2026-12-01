@@ -71,6 +71,8 @@ export function createChatStream(store: Store, userId: string, chatId: string, c
         let text = "";
         let reasoning = "";
         let found: WebSource[] = [];
+        // A reply that only attached files (for example an image) is complete without text.
+        let attached = false;
         const sources = () => found.length ? finalizeSources(found, text) : undefined;
         let lastSave = 0;
         let outputExceeded = false;
@@ -129,7 +131,7 @@ export function createChatStream(store: Store, userId: string, chatId: string, c
             controller.signal.throwIfAborted();
           }
           await runner({ model, prompt, images, authorize: security?.check, signal: controller.signal, assistantMessageId: turn.assistant.id,
-            onAttachments: () => { if (checkAccess()) send({ type: "attachments" }); },
+            onAttachments: () => { attached = true; if (checkAccess()) send({ type: "attachments" }); },
             onCodeEvent: event => { if (checkAccess()) send({ type: "code", event }); },
             onWeb: update => {
               if (controller.signal.aborted || !checkAccess()) return;
@@ -141,7 +143,7 @@ export function createChatStream(store: Store, userId: string, chatId: string, c
             onContext: note => { if (checkAccess()) send({ type: "context", note }); },
             onDelta: text => accept(text, false), onReplace: text => accept(text, true), onReasoning: acceptReasoning });
           if (controller.signal.aborted) throw new DOMException("Reply cancelled", "AbortError");
-          if (!text.trim()) throw new AppError(503, "Copilot returned no text. The request was saved, but no answer was generated.");
+          if (!text.trim() && !attached) throw new AppError(503, "Copilot returned no text. The request was saved, but no answer was generated.");
         } catch (cause) {
           status = controller.signal.aborted ? "cancelled" : "error";
           if (outputExceeded) error = "Reply stopped at the 32,000-character output limit.";
