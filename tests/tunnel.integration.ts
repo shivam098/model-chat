@@ -134,7 +134,7 @@ test("tunnel mode allows email/password signup without OTP and preserves secure 
     await start(true);
     const headers = { host: new URL(remote).host, origin: remote, "content-type": "application/json", "x-forwarded-proto": "https" };
     const access = await (await directRequest(local + "/api/access", { headers })).json();
-    assert.deepEqual(access, { tunnelMode: true, registrationAllowed: true });
+    assert.deepEqual(access, { tunnelMode: true, registrationAllowed: true, installAddress: "https://example-owner.github.io/model-chat/" }, "the shareable address, where the app can be installed on a phone");
     assert.equal((await directRequest(local + "/api/auth/sign-up/email", { method: "POST", headers, body: "{}" })).status, 400);
     for (const invalid of [{ email: "not-email", password }, { email: "new@example.test", password: "short" }]) {
       assert.equal((await directRequest(local + "/api/auth/sign-up/email", { method: "POST", headers, body: JSON.stringify(invalid) })).status, 400);
