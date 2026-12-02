@@ -515,6 +515,42 @@ kbd{display:inline-block;padding:0 4px;border:1px solid var(--line-strong);borde
 .project-form input{flex:1;min-width:0;height:36px;padding:0 12px;border:1px solid var(--line-strong);border-radius:8px;background:var(--surface);font-size:14px}
 @media (max-width:1100px){.code-panel{position:fixed;inset:0 0 0 auto;z-index:18;width:min(480px,100%);min-width:0;box-shadow:var(--shadow-lg)}}
 @media (max-width:760px){.code-panel{width:100%}.topbar-action>span{display:none}.topbar-action{padding:0 10px}.mode-switch>button{padding:0 10px}.project-chip{max-width:140px}.project-form input,.preview-form input{font-size:16px}}
+.browser-chip-group{display:inline-flex;align-items:center;gap:2px}
+.browser-panel{display:flex;flex-direction:column;width:min(760px,52vw);min-width:380px;border-left:1px solid var(--line);background:var(--surface)}
+.browser-head{display:flex;align-items:center;gap:6px;height:56px;min-height:56px;padding:0 8px 0 16px}
+.browser-title{display:flex;align-items:center;gap:8px;flex:1;min-width:0;font-size:14px;font-weight:500}
+.browser-title>svg{flex:none;color:var(--accent)}
+.browser-status{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:2px 8px;border-radius:10px;background:var(--sunken);font-size:11.5px;font-weight:400;color:var(--text-2)}
+.browser-status.model{background:rgba(var(--lamp),.16);color:var(--text)}
+.browser-status.user{background:var(--accent-fill);color:var(--on-accent)}
+.browser-control,.browser-stop{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
+.browser-stop{color:var(--danger)}
+.browser-bar{display:flex;align-items:center;gap:2px;padding:0 10px 8px}
+.browser-bar input{flex:1;min-width:0;height:34px;padding:0 12px;border:1px solid var(--line-strong);border-radius:17px;background:var(--sunken);font-size:13.5px}
+.browser-tabs{display:flex;align-items:center;gap:4px;padding:0 10px 8px;overflow-x:auto;border-bottom:1px solid var(--line)}
+.browser-tab{display:inline-flex;align-items:center;flex:none;max-width:190px;height:28px;border:1px solid var(--line);border-radius:8px;background:var(--surface)}
+.browser-tab.active{border-color:var(--accent-line);background:var(--sunken)}
+.browser-tab>button{display:inline-flex;align-items:center;height:100%;border:0;background:transparent;font-size:12px;color:var(--text-2)}
+.browser-tab>button:first-child{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:0 4px 0 10px}
+.browser-tab>button:first-child:only-child{padding-right:10px}
+.browser-tab>button+button{padding:0 6px;color:var(--text-3)}
+.browser-tab.active>button:first-child{color:var(--text)}
+.browser-notice{margin:8px 10px 0;padding:6px 10px;border-radius:8px;background:var(--sunken);font-size:12.5px;line-height:18px;color:var(--text-2)}
+.browser-screen{position:relative;display:flex;align-items:flex-start;justify-content:center;flex:1;min-height:0;overflow:auto;padding:10px;background:var(--sunken)}
+.browser-screen>canvas{display:block;width:100%;height:auto;max-height:100%;object-fit:contain;border:1px solid var(--line);border-radius:6px;background:#fff;cursor:default;outline:none}
+.browser-screen>canvas:focus-visible{border-color:var(--accent)}
+.browser-screen>canvas.hidden{display:none}
+.browser-screen.zoomed{justify-content:flex-start}
+.browser-message{display:flex;flex-direction:column;align-items:center;gap:12px;margin:auto;max-width:420px;text-align:center;font-size:14px;line-height:22px;color:var(--text-2)}
+.browser-message>p{margin:0}
+p.browser-message{flex-direction:row;justify-content:center;gap:8px}
+.browser-foot{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:8px 10px;border-top:1px solid var(--line)}
+.browser-foot>.text-button{display:inline-flex;align-items:center;gap:5px}
+.browser-foot>.text-button.active{color:var(--accent);font-weight:500}
+.browser-foot>small{flex:1;min-width:160px;font-size:11.5px;color:var(--text-3)}
+.browser-typer{flex-basis:100%;height:36px;padding:6px 10px;border:1px solid var(--line-strong);border-radius:8px;background:var(--surface);font-size:16px;resize:none}
+@media (max-width:1100px){.browser-panel{position:fixed;inset:0 0 0 auto;z-index:18;width:min(760px,100%);min-width:0;box-shadow:var(--shadow-lg)}}
+@media (max-width:760px){.browser-panel{width:100%}.browser-head{padding-left:12px}.browser-control{padding:0 6px}.browser-bar input{font-size:16px}.browser-screen{padding:4px}.browser-foot>small{display:none}}
 .auth-only .auth-mobile-brand{display:block;margin-bottom:40px}
 .auth-only .auth-toggle{display:flex;justify-content:center;gap:12px}
 .two-factor>p{margin:0 0 8px}

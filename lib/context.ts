@@ -20,19 +20,23 @@ Respect user privacy and safety. Do not disclose secrets or facilitate harmful c
  * `images`: "available" adds Copilot's image tool (its instruction comes in `imageText`); "unavailable" tells the model to say
  * plainly that image generation isn't available to the account.
  */
-export function systemInstruction(toolInstruction?: string, webSearch = false, pageReader = false, imageText?: string) {
+export function systemInstruction(toolInstruction?: string, webSearch = false, pageReader = false, imageText?: string, browser = false) {
+  const browsing = (text: string) => browser
+    ? text.replace(/Never pretend to execute code, open a URL, or read beyond the supplied text(?:, images and web search results| and images)\./, "Never pretend to have opened or read a page you didn't open with the browser tools, or to have run code you didn't run.")
+    : text;
   if (!webSearch) {
     const tools = [toolInstruction, imageText].filter(Boolean).join("\n");
     if (!tools) return BASE_INSTRUCTION;
-    return BASE_INSTRUCTION.replace(NO_TOOLS, toolInstruction ? tools : `${tools}\nYou have no other tools, file access, shell, browsing or access to other chats.`);
+    return browsing(BASE_INSTRUCTION.replace(NO_TOOLS, toolInstruction ? tools : `${tools}\nYou have no other tools, file access, shell, browsing or access to other chats.`));
   }
   // Web-enabled chats: search and cite; everything else (files, shell, other chats) stays unavailable. Deep research can also read pages in full.
-  const web = pageReader ? WEB_INSTRUCTION.replace(NO_PAGE_READING, PAGE_READING) : WEB_INSTRUCTION;
+  const web = pageReader ? WEB_INSTRUCTION.replace(NO_PAGE_READING, PAGE_READING)
+    : browser ? WEB_INSTRUCTION.replace(NO_PAGE_READING, "To read a page in full, open it with the browser tools.") : WEB_INSTRUCTION;
   const tools = toolInstruction ? [toolInstruction, imageText, web].filter(Boolean).join("\n") : `${[imageText, web].filter(Boolean).join("\n")}\nYou have no other tools, file access, shell or access to other chats.`;
-  return BASE_INSTRUCTION.replace(NO_TOOLS, tools)
+  return browsing(BASE_INSTRUCTION.replace(NO_TOOLS, tools)
     .replace("Never pretend to execute code, open a URL, or read beyond the supplied text and images.", pageReader
       ? "Never pretend to execute code or to have read a page you did not read with read_page."
-      : "Never pretend to execute code, open a URL, or read beyond the supplied text, images and web search results.");
+      : "Never pretend to execute code, open a URL, or read beyond the supplied text, images and web search results."));
 }
 export const SYSTEM_INSTRUCTION = BASE_INSTRUCTION;
 

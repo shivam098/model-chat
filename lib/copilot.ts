@@ -245,7 +245,8 @@ export function safeSessionConfig(model: string, directory: string, sessionId: s
     configDirectory: copilotHome,
     streaming: true,
     systemMessage: { mode: "replace", content: systemInstruction(tools.length ? toolInstruction : undefined, webSearch, extra.pageReader,
-      images ? imageInstruction(tools.some(tool => tool.name === "run_python")) : extra.images === "unavailable" ? IMAGES_UNAVAILABLE : undefined) },
+      images ? imageInstruction(tools.some(tool => tool.name === "run_python")) : extra.images === "unavailable" ? IMAGES_UNAVAILABLE : undefined,
+      tools.some(tool => tool.name.startsWith("browser_"))) },
     onPermissionRequest: request => (request.kind === "custom-tool" && allowed.has(request.toolName))
       || (webSearch && request.kind === "mcp" && request.serverName === WEB_SERVER && request.toolName === WEB_TOOL)
       || (images && imagePermission(request))

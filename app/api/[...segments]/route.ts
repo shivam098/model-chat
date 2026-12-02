@@ -9,6 +9,10 @@ import { LIMITS, MESSAGE_BODY_BYTES } from "@/lib/contracts";
 import { validateFileName } from "@/lib/files";
 import { imageAccess, listModels, modelLevels, replyReasoningEffort, runCopilotReply, type ReplyRunner } from "@/lib/copilot";
 import { IMAGE_EXTENSIONS, IMAGE_STAGE, imageFileName } from "@/lib/image-tool";
+import { browserAvailability, openBrowser, type BrowserSession, type ReplyBinding } from "@/lib/browser/session";
+import { browserInstruction, createBrowserTools } from "@/lib/browser/tools";
+import { browserAudit, handleBrowserApi } from "@/lib/browser/routes";
+import { INSTALL_BRAVE } from "@/lib/browser/brave";
 import { prepareImageTurn } from "@/lib/image-turn";
 import { chooseSummaryModel } from "@/lib/condense";
 import { codeToolInstruction, createCodeTool, previewMatches } from "@/lib/code-tool";
@@ -180,6 +184,7 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
       return Response.json(run("models.list", null, () => ({ models: models.map(m => ({ id: m.id, name: m.name, multiplier: m.billing?.multiplier, vision: Boolean(m.capabilities.supports.vision && m.capabilities.limits.vision), maxImages: m.capabilities.limits.vision?.max_prompt_images, levels: modelLevels(m) })), authenticated: true })));
     }
     if (s[0] === "code") return await handleCodeApi(request, s, ctx, guard, store);
+    if (s[0] === "browser") return await handleBrowserApi(request, s, ctx, guard, store);
     if (s[0] !== "chats") throw new AppError(404, "Endpoint not found.");
     if (s.length === 1) {
       if (method === "GET") return Response.json({ chats: run("chat.list", user.id, () => store.listChats(user.id)) });
@@ -267,9 +272,13 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
         model: z.string().min(1).max(128),
         thinking: z.enum(THINKING_LEVELS).optional(),
         fileIds: z.array(z.uuid()).default([]),
+        // The message box's Browser switch: this reply may use the account's own Brave.
+        browser: z.boolean().default(false),
         ...editFields,
       }).strict(), MESSAGE_BODY_BYTES);
       if (new Set(body.fileIds).size !== body.fileIds.length) throw new AppError(400, "Repeated file IDs are not allowed.");
+      if (body.browser && ctx.delegationId) { guard.record(ctx, "browser.request", chatId, "denied", "acting", true); throw new AppError(403, "The browser isn't available while acting as another user."); }
+      if (body.browser && !browserAvailability().available) throw new AppError(503, INSTALL_BRAVE);
       store.assertIdle(user.id, chatId);
       store.contextFiles(user.id, chatId, body.fileIds);
       const models = await listModels();
@@ -286,15 +295,21 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
       // Copilot's image tool follows the web search setting; the account's catalog says whether its image model is available.
       const imageGeneration = web ? await imageAccess() : undefined;
       guard.check(ctx);
-      const base: ReplyRunner = sandbox ? input => turn.runner({
-        ...input,
-        toolInstruction: codeToolInstruction(sandbox, Boolean(input.webSearch), input.imageGeneration === "available"),
-        tools: [createCodeTool({
+      // The code runner and (when switched on) the browser tools, with one instruction describing exactly the tools offered.
+      const base: ReplyRunner = input => {
+        const browserTools = input.tools ?? [];
+        const tools = [...(sandbox ? [createCodeTool({
           store, access: ctx, chatId, assistantMessageId: input.assistantMessageId!, signal: input.signal,
           authorize: () => { guard.check(ctx); }, onProgress: input.onProgress, onActivity: input.onActivity, onAttachments: input.onAttachments,
           audit: (action, objectId, outcome, reason) => guard.record(ctx, action, objectId, outcome, reason, true),
-        })],
-      }) : turn.runner;
+        })] : []), ...browserTools];
+        const instruction = [
+          sandbox ? codeToolInstruction(sandbox, Boolean(input.webSearch), input.imageGeneration === "available", browserTools.length > 0) : undefined,
+          browserTools.length ? browserInstruction() : undefined,
+          !sandbox && browserTools.length ? "You have no other tools apart from those described here, no file access and no shell." : undefined,
+        ].filter(Boolean).join("\n");
+        return turn.runner({ ...input, tools: tools.length ? tools : undefined, toolInstruction: instruction || undefined });
+      };
       const imaging: ReplyRunner = !imageGeneration ? base : input => {
         let made = 0;
         return base({
@@ -320,10 +335,30 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
           onImageUsage: usage => guard.record(ctx, "image.usage", chatId, "allowed", `${usage.model} · ${usage.credits === null ? "cost not reported" : `${usage.credits} AI credits`}${usage.imageTokens !== null ? ` · ${usage.imageTokens} image tokens` : ""}${usage.outputTokens !== null ? ` · ${usage.outputTokens} output tokens` : ""}`, true),
         });
       };
-      const runner: ReplyRunner = !web ? imaging : async input => {
+      // The browser switch: this reply's browser tools open (or reuse) the account's own Brave; downloads during the reply become its files.
+      const browsing: ReplyRunner = !body.browser ? imaging : async input => {
+        const binding: ReplyBinding = { chatId, messageId: input.assistantMessageId!, access: ctx, onAttachments: input.onAttachments };
+        let bound: BrowserSession | undefined;
+        const tools = createBrowserTools({
+          session: async () => {
+            guard.check(ctx);
+            const session = await openBrowser(user.id, user.email, store, browserAudit(guard, ctx), input.signal,
+              () => input.onProgress?.("Waiting to start the browser: this computer is short of memory. It starts by itself as soon as memory frees up; Stop cancels it."));
+            // Sending a message with Browser on hands the browser to the model; taking over during the reply still stops it.
+            if (!bound) session.setControl("model");
+            session.reply = binding; bound = session;
+            return session;
+          },
+          signal: input.signal, onProgress: input.onProgress, onActivity: input.onActivity,
+          audit: (action, outcome, reason) => guard.record(ctx, action, chatId, outcome, reason, true),
+        });
+        try { await imaging({ ...input, tools }); }
+        finally { if (bound?.reply === binding) bound.reply = null; }
+      };
+      const runner: ReplyRunner = !web ? browsing : async input => {
         let searches = 0;
         try {
-          await imaging({ ...input, webSearch: true, onWeb: update => { searches = update.searches; input.onWeb?.(update); } });
+          await browsing({ ...input, webSearch: true, onWeb: update => { searches = update.searches; input.onWeb?.(update); } });
         } finally {
           // Audited without query text: actor, subject, chat and how many searches the reply made.
           if (searches) guard.record(ctx, "web.search", chatId, "allowed", `${searches} search${searches === 1 ? "" : "es"}`, true);

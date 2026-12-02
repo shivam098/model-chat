@@ -9,7 +9,7 @@ import { AccessService } from "../lib/access";
 import { replyReasoningEffort, safeSessionConfig, modelLevels, type ReplyInput } from "../lib/copilot";
 import { nearestLevel } from "../lib/thinking";
 import { htmlToText, isPublicAddress, readPage, PageReadError } from "../lib/page-reader";
-import { allowedDestination, BlockedDestination, blockedHostname, resolveDestination, setNetworkTable } from "../lib/network-guard";
+import { ageNetworkTable, allowedDestination, BlockedDestination, blockedHostname, checkDestination, parseMacRoute, parseMacSearchDomains, resolveDestination, setNetworkSystem, setNetworkTable } from "../lib/network-guard";
 import { beginResearch, cancelResearch, finalizeReport, parsePlan, researchAllowed, startResearch, RESEARCH_CAPS } from "../lib/research";
 import { systemInstruction } from "../lib/context";
 
@@ -97,6 +97,73 @@ test("outbound fetches reach only addresses this PC routes to the internet: neve
     await assert.rejects(readPage("http://vpn-only.example/", { resolve: async () => [{ address: "207.46.13.1", family: 4 }] }), /only through a VPN or another network/);
     await assert.rejects(resolveDestination("build.corp.example.com"), BlockedDestination);
   } finally { setNetworkTable(null); }
+});
+test("a VPN that connects after the routes were read is refused by the very next check, and unreadable routes refuse everything", async () => {
+  let routes = [{ DestinationPrefix: "0.0.0.0/0", InterfaceIndex: 6, NextHop: "192.168.1.1" }];
+  let readable = true;
+  setNetworkSystem({ platform: "win32", run: async command => {
+    assert.equal(command, "powershell.exe");
+    if (!readable) throw new Error("Get-NetRoute failed");
+    return JSON.stringify({ routes, suffixes: [] });
+  } });
+  try {
+    assert.equal(await checkDestination("207.46.13.1"), true);
+    // The owner connects the VPN; it now carries 207.46.0.0/16. Past the one-minute mark, the next check waits for the re-read.
+    routes = [...routes, { DestinationPrefix: "207.46.0.0/16", InterfaceIndex: 41, NextHop: "0.0.0.0" }];
+    ageNetworkTable(61_000);
+    assert.equal(await checkDestination("207.46.13.1"), false);
+    await assert.rejects(resolveDestination("207.46.13.1"), /private network or a VPN/);
+    await assert.rejects(readPage("http://vpn-only.example/", { resolve: async () => [{ address: "207.46.13.1", family: 4 }] }), /only through a VPN or another network/);
+    assert.equal(await checkDestination("8.8.8.8"), true);
+    // If the routes can't be read again, nothing outside is opened until they can.
+    readable = false;
+    ageNetworkTable(61_000);
+    await assert.rejects(resolveDestination("8.8.8.8"), /couldn't read this PC's network routes/);
+    assert.equal(allowedDestination("8.8.8.8"), false);
+    assert.equal(await checkDestination("8.8.8.8"), false);
+    readable = true;
+    assert.equal(await checkDestination("8.8.8.8"), true);
+  } finally { setNetworkSystem(null); }
+});
+test("macOS: an address is allowed only through the default route's interface and a gateway; search domains come from scutil", async () => {
+  const route = (iface: string, gateway?: string) => `   route to: x\ndestination: default\n${gateway ? `    gateway: ${gateway}\n` : ""}  interface: ${iface}\n      flags: <UP,GATEWAY,DONE,STATIC,PRCLONING>\n`;
+  let dns = "DNS configuration\n\nresolver #1\n  search domain[0] : corp.example.com\n  search domain[1] : lab.example.net\n  nameserver[0] : 10.0.0.2\n";
+  const calls: string[] = [];
+  setNetworkSystem({ platform: "darwin", run: async (command, args) => {
+    calls.push([command, ...args].join(" "));
+    if (command === "scutil") { if (!dns) throw new Error("scutil failed"); return dns; }
+    const target = args.at(-1);
+    if (target === "default") { if (args.includes("-inet6")) throw new Error("route: writing to routing socket: not in table"); return route("en0", "192.168.1.1"); }
+    if (target === "8.8.8.8") return route("en0", "192.168.1.1");
+    if (target === "207.46.13.1") return route("utun3", "10.8.0.1");
+    if (target === "93.184.216.34") return route("en0");
+    throw new Error("route: writing to routing socket: not in table");
+  } });
+  try {
+    assert.equal(await checkDestination("8.8.8.8"), true);
+    assert.equal(await checkDestination("::ffff:8.8.8.8"), true);
+    assert.equal(await checkDestination("207.46.13.1"), false, "VPN interface");
+    assert.equal(await checkDestination("2606:4700::1111"), false, "no IPv6 default route");
+    assert.equal(await checkDestination("1.1.1.1"), false, "no route at all");
+    assert.equal(await checkDestination("93.184.216.34"), false, "on the local link, not through the gateway");
+    assert.equal(allowedDestination("8.8.8.8"), true);
+    assert.equal(allowedDestination("9.9.9.9"), false, "not asked yet");
+    assert.ok(calls.includes("route -n get 8.8.8.8"));
+    for (const host of ["build.corp.example.com", "x.lab.example.net"]) assert.equal(blockedHostname(host), true, host);
+    assert.equal(blockedHostname("figma.com"), false);
+    dns = "";
+    ageNetworkTable(61_000);
+    await assert.rejects(resolveDestination("8.8.8.8"), /couldn't read this PC's network routes/);
+  } finally { setNetworkSystem(null); }
+  assert.deepEqual(parseMacRoute(route("en0", "192.168.1.1")), { interface: "en0", gateway: "192.168.1.1" });
+  assert.deepEqual(parseMacSearchDomains(dns || "  search domain[0] : a.example\nsearch domain[3]: b.example"), ["a.example", "b.example"]);
+});
+test("macOS host: the real route check reads this Mac's routes and allows public addresses only via its default route", { skip: process.platform !== "darwin" }, async () => {
+  setNetworkSystem(null);
+  assert.equal(await checkDestination("8.8.8.8"), true);
+  assert.equal(await checkDestination("127.0.0.1"), false);
+  assert.ok((await resolveDestination("example.com")).length > 0);
+  await assert.rejects(resolveDestination("localhost"), BlockedDestination);
 });
 
 test("research plans parse safely, reports cite only pages that were read, and the web-reading instruction replaces 'cannot browse'", () => {

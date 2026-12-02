@@ -70,7 +70,7 @@ export function isPublicAddress(address: string): boolean {
 }
 
 type Resolver = (host: string) => Promise<{ address: string; family: number }[]>;
-type Allow = (address: string, port: number) => boolean;
+type Allow = (address: string, port: number) => boolean | Promise<boolean>;
 export interface ReaderOptions { resolve?: Resolver; allow?: Allow; signal?: AbortSignal; timeoutMs?: number }
 const systemResolve: Resolver = async host => (await dns.lookup(host, { all: true, verbatim: true })).map(item => ({ address: item.address, family: item.family }));
 
@@ -83,7 +83,8 @@ async function resolveAllowed(host: string, port: number, resolve: Resolver, all
   if (/^localhost\.?$|\.localhost\.?$/i.test(literal)) throw new PageReadError(`${host} is a local, private or reserved address, which the page reader never opens.`);
   const addresses = isIP(literal) ? [{ address: literal, family: isIP(literal) }] : await resolve(literal).catch(() => { throw new PageReadError(`${host} could not be found.`); });
   if (!addresses.length) throw new PageReadError(`${host} could not be found.`);
-  const refused = addresses.find(item => !allow(item.address, port));
+  let refused = false;
+  for (const item of addresses) if (!(await allow(item.address, port))) { refused = true; break; }
   if (refused) throw new PageReadError(`${host} is a local, private or reserved address, or one this PC reaches only through a VPN or another network, which the page reader never opens.`);
   return addresses;
 }
@@ -96,7 +97,7 @@ function decodeBody(stream: Readable, encoding: string | undefined): Readable {
   return stream;
 }
 
-async function fetchOnce(url: URL, options: Required<Pick<ReaderOptions, "resolve" | "allow">> & { signal: AbortSignal }) {
+async function fetchOnce(url: URL, options: Required<Pick<ReaderOptions, "resolve" | "allow">> & { recheck: (address: string, port: number) => boolean; signal: AbortSignal }) {
   if (url.protocol !== "http:" && url.protocol !== "https:") throw new PageReadError("Only http and https pages can be read.");
   if (url.username || url.password) throw new PageReadError("Links with embedded sign-in details aren't opened.");
   const port = Number(url.port) || (url.protocol === "https:" ? 443 : 80);
@@ -134,7 +135,7 @@ async function fetchOnce(url: URL, options: Required<Pick<ReaderOptions, "resolv
     request.on("socket", (socket: Socket) => {
       const verify = () => {
         const remote = socket.remoteAddress;
-        if (!remote || !options.allow(remote, socket.remotePort || port)) request.destroy(new PageReadError(`${host} connected to an address the page reader never opens.`));
+        if (!remote || !options.recheck(remote, socket.remotePort || port)) request.destroy(new PageReadError(`${host} connected to an address the page reader never opens.`));
       };
       if (socket.connecting) socket.once("connect", verify); else verify();
       socket.once("secureConnect", verify);
@@ -196,7 +197,12 @@ export async function readPage(address: string, options: ReaderOptions = {}): Pr
   // By default an address must also be reached through this PC's internet route, never a VPN into a corporate network.
   const guard = options.allow ? undefined : await import("./network-guard");
   await guard?.loadNetworkTable();
-  const config = { resolve: options.resolve ?? systemResolve, allow: options.allow ?? ((ip: string) => guard!.allowedDestination(ip)), signal };
+  // The socket re-check is synchronous: it uses the decisions the (awaited) lookup check just made.
+  const config = {
+    resolve: options.resolve ?? systemResolve, signal,
+    allow: options.allow ?? ((ip: string) => guard!.checkDestination(ip)),
+    recheck: options.allow ? (ip: string, port: number) => options.allow!(ip, port) === true : (ip: string) => guard!.allowedDestination(ip),
+  };
   for (let hop = 0; ; hop++) {
     const response = await fetchOnce(url, config);
     if (response.status >= 300 && response.status < 400) {

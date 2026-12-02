@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { ArrowDown, ArrowRight, ArrowUp, BookOpen, Brain, ChevronDown, ChevronLeft, ChevronRight, Code2, Eye, FileText, FileX, FolderOpen, Globe, Image as ImageIcon, Layers, Leaf, LoaderCircle, LogOut, Menu, MessageSquare, Mic, Moon, PanelLeft, PanelRight, Pencil, Plus, RefreshCw, Settings2, ShieldCheck, Smartphone, Square, SquarePen, Sun, Telescope, Trash2, Volume2, X } from "lucide-react";
+import { AppWindow, ArrowDown, ArrowRight, ArrowUp, BookOpen, Brain, ChevronDown, ChevronLeft, ChevronRight, Code2, Eye, FileText, FileX, FolderOpen, Globe, Image as ImageIcon, Layers, Leaf, LoaderCircle, LogOut, Menu, MessageSquare, Mic, Moon, PanelLeft, PanelRight, Pencil, Plus, RefreshCw, Settings2, ShieldCheck, Smartphone, Square, SquarePen, Sun, Telescope, Trash2, Volume2, X } from "lucide-react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { FILE_ACCEPT, LIMITS, type Attachment, type Chat, type ChatDetail, type Message, type Model, type StreamEvent, type WebSource } from "@/lib/contracts";
@@ -9,6 +9,7 @@ import { dictationConstructor, voiceError, type Dictation, type VoiceWindow } fr
 import { DEMOS, type DemoId } from "@/lib/demos";
 import type { AccountView, AppUser } from "@/lib/access";
 import { AdminPanel } from "./admin-panel";
+import { BrowserPanel } from "./browser-panel";
 import { CodeCard, CodePanel, ProjectPicker, TwoFactorSettings, folderName, mergeCodeEvent, type CodingStatus, type Decision, type PanelTab } from "./code-mode";
 import { LampLight } from "./lamp-light";
 import { ModelPicker } from "./model-picker";
@@ -171,6 +172,11 @@ export function ChatApp() {
   const [openThinking, setOpenThinking] = useState<Set<string>>(() => new Set());
   const [codeStatus, setCodeStatus] = useState<CodingStatus | null>(null);
   const [webInfo, setWebInfo] = useState<{ enabled: boolean; scope: string; reason: string | null } | null>(null);
+  // The account's own Brave browser: whether this host can run it, whether replies may use it, and whether its live view is open.
+  const [browserInfo, setBrowserInfo] = useState<{ available: boolean; reason: string | null } | null>(null);
+  const [browserMode, setBrowserMode] = useState(false);
+  const [browserPanel, setBrowserPanel] = useState(false);
+  const [clearingBrowser, setClearingBrowser] = useState(false);
   const [projectPicker, setProjectPicker] = useState(false);
   const [codePanel, setCodePanel] = useState<PanelTab | null>(null);
   const [deciding, setDeciding] = useState<Set<string>>(() => new Set());
@@ -233,6 +239,9 @@ export function ChatApp() {
   // Deep research needs web search for this account (never while acting) and works in ordinary chats.
   const researchAvailable = Boolean(webInfo?.enabled) && !codeChat && !acting;
   const researchMode = research && researchAvailable;
+  // The browser is for every account (never while acting) in ordinary chats.
+  const browserAvailable = Boolean(browserInfo) && !codeChat && !acting;
+  const browserOn = browserMode && browserAvailable && Boolean(browserInfo?.available);
   function api<T>(url: string, init?: RequestInit) {
     const subject = userRef.current?.id;
     return requestJson<T>(url, { ...init, headers: { ...(subject ? { "x-model-chat-subject": subject } : {}), ...init?.headers } });
@@ -246,7 +255,7 @@ export function ChatApp() {
     setUser(account.user); setActor(account.actor); setDetail(null); setChats([]); setDraft(""); setSelectedModel(""); setThinking(null);
     setAdmin(false); setMenu(false); setSidebar(false); setSettings(false); setDraftState("saved");
     setFilePreview(null);
-    setCodeStatus(null); setProjectPicker(false); setCodePanel(null); setWebInfo(null);
+    setCodeStatus(null); setProjectPicker(false); setCodePanel(null); setWebInfo(null); setBrowserInfo(null); setBrowserMode(false); setBrowserPanel(false);
     setTransfers([]); setStreamStage("Waiting for the model");
     if (chatId !== undefined) window.history.replaceState(null, "", chatId ? `?chat=${chatId}` : "/");
   }
@@ -333,6 +342,9 @@ export function ChatApp() {
     api<NonNullable<typeof webInfo>>("/api/web-status")
       .then(result => { if (alive) setWebInfo(result); })
       .catch(() => { if (alive) setWebInfo(null); });
+    api<{ available: boolean; reason: string | null }>("/api/browser")
+      .then(result => { if (alive) setBrowserInfo({ available: result.available, reason: result.reason }); })
+      .catch(() => { if (alive) setBrowserInfo(null); });
     api<CodingStatus>("/api/code/status")
       .then(result => { if (alive) setCodeStatus(result); })
       .catch(() => { if (alive) setCodeStatus(null); });
@@ -411,7 +423,7 @@ export function ChatApp() {
     setDraft(""); setBusy(false); setUploading(false); setTransfers([]); setSettings(false); setSidebar(false);
     setMenu(false); setHow(false); setDemoLoading(false);
     setActor(null); setAdmin(false); setSwitching(false);
-    setCodeStatus(null); setProjectPicker(false); setCodePanel(null); setWebInfo(null);
+    setCodeStatus(null); setProjectPicker(false); setCodePanel(null); setWebInfo(null); setBrowserInfo(null); setBrowserMode(false); setBrowserPanel(false);
     setFilePreview(null); setStreamStage("Waiting for the model");
     setSpeaking(null); setInterim(""); setVoiceConsent(false); setConnectionError("");
     window.history.replaceState(null, "", "/");
@@ -617,7 +629,7 @@ export function ChatApp() {
       const response = await fetch(`/api/chats/${chat.id}/messages`, {
         method: "POST", signal: controller.signal,
         headers: { "Content-Type": "application/json", "x-model-chat-subject": ownerId! },
-        body: JSON.stringify({ content, model: selectedModel, ...(thinkingLevel ? { thinking: thinkingLevel } : {}), fileIds: selectedFiles.map(f => f.id), ...(edit ? { editOf: edit.id, keepFileIds: edit.keep } : {}) }),
+        body: JSON.stringify({ content, model: selectedModel, ...(thinkingLevel ? { thinking: thinkingLevel } : {}), ...(browserOn ? { browser: true } : {}), fileIds: selectedFiles.map(f => f.id), ...(edit ? { editOf: edit.id, keepFileIds: edit.keep } : {}) }),
       });
       if (!response.ok) {
         const data = await response.json();
@@ -962,6 +974,17 @@ export function ChatApp() {
     } catch (error) { if (epoch === workspaceEpoch.current) report(error); }
     finally { setRescanning(false); }
   }
+  async function clearBrowser() {
+    if (!window.confirm("Clear your browser data? This closes your browser and deletes its sign-ins, cookies, history and cache on the host. Files it already downloaded are kept.")) return;
+    setClearingBrowser(true);
+    try {
+      await api("/api/browser/clear", { method: "POST" });
+      setBrowserPanel(false);
+      const text = "Browser data cleared. Next time you open the browser, sites start signed out.";
+      setOkNotice(text); setNotice(text);
+    } catch (error) { report(error); }
+    finally { setClearingBrowser(false); }
+  }
   async function saveTitle(event: FormEvent) {
     event.preventDefault();
     if (!rename) return;
@@ -1284,6 +1307,12 @@ export function ChatApp() {
               {researchAvailable && <button type="button" className="research-chip" aria-pressed={researchMode} disabled={composeLocked}
                 title={researchMode ? "Deep research is on for this message: you'll review a plan, then it searches, reads full pages and writes a cited report in the background." : "Deep research: plan, search, read full pages and write a cited report. Runs in the background; you review the plan first."}
                 onClick={() => { setResearch(value => !value); composer.current?.focus(); }}><Telescope size={14} aria-hidden="true" /><span>Deep research</span></button>}
+              {browserAvailable && <span className="browser-chip-group">
+                <button type="button" className="research-chip browser-chip" aria-pressed={browserOn} disabled={composeLocked}
+                  title={!browserInfo?.available ? browserInfo?.reason || "The browser isn't available." : browserOn ? "Browser is on: the model can use your own browser on the host (open sites, click, type). Your input in the live view takes over." : "Let the model use a browser for this account (for example a site you sign in to, such as Figma)."}
+                  onClick={() => { const on = !browserMode; setBrowserMode(on); if (on) setBrowserPanel(true); composer.current?.focus(); }}><AppWindow size={14} aria-hidden="true" /><span>Browser</span></button>
+                {browserOn && !browserPanel && <button type="button" className="icon-button tool" aria-label="Show the browser" title="Show the live browser" onClick={() => setBrowserPanel(true)}><PanelRight size={16} /></button>}
+              </span>}
               {codeReady && <div className="mode-switch" role="group" aria-label="Mode">
                 <button type="button" aria-pressed={!codeChat} disabled={composeLocked} title="Ordinary chat: no access to this computer" onClick={() => { if (codeChat) void newChat(); }}>Chat</button>
                 <button type="button" aria-pressed={codeChat} disabled={composeLocked} title="Work on a project folder on this computer, with your approval for each command and change" onClick={() => { if (!codeChat) void chooseCode(); }}>Code</button>
@@ -1320,6 +1349,8 @@ export function ChatApp() {
     {codeChat && codePanel && detail && <CodePanel chatId={detail.chat.id} project={detail.chat.projectPath || ""} events={detail.codeEvents || []} live={Boolean(detail.codeLive) || replyRunning}
       tab={codePanel} appPort={codeStatus?.localUrl.split(":").pop() || "3210"} remote={codeStatus?.via === "tunnel"} api={api} onTab={setCodePanel} onClose={() => setCodePanel(null)}
       onChanged={() => void refreshChat(detail.chat.id).catch(report)} onError={report} />}
+    {browserPanel && browserAvailable && <BrowserPanel key={user.id} api={api} subject={user.id} onClose={() => setBrowserPanel(false)} onError={report}
+      replyRunning={busy || remoteBusy} onStopReply={() => void stop()} />}
     {projectPicker && <Dialog title="Open a project" onClose={() => setProjectPicker(false)}>
       <ProjectPicker api={api} root={codeStatus?.projectsRoot || null} platform={codeStatus?.platform} onOpen={openCodeChat} />
     </Dialog>}
@@ -1357,6 +1388,13 @@ export function ChatApp() {
       {webInfo?.enabled && <div className="settings-section"><h3><Telescope size={16} /> Deep research</h3>
         <p>Turn on <strong>Deep research</strong> in the message box for one message. The model drafts a plan for you to review or edit; after you start it, it searches the web, reads full pages and writes a long report with numbered citations and a sources list. It runs on the server, so you can close the tab or open other chats and come back to the result. Stop ends it.</p>
         <p>Each run uses up to 12 searches, 10 full pages, 45 model requests and 15 minutes, with your chosen model and thinking level (the plan uses at most Medium). Searches run on GitHub&apos;s servers; <strong>full pages are downloaded by this computer</strong> from public internet addresses only, never local or private ones, without cookies or saved sign-ins. Pages that need JavaScript, PDFs and sites blocked by this computer&apos;s network protection can&apos;t be read. Start, finish and counts are audited, without search text or page contents.</p>
+      </div>}
+      {browserInfo && !acting && <div className="settings-section"><h3><AppWindow size={16} /> Browser</h3>
+        {browserInfo.available ? <>
+          <p>Turn on <strong>Browser</strong> in the message box and the model can use a real Brave browser on the host computer: open sites, read pages, click, type, scroll, drag and take screenshots, for example in Figma after you sign in. The live view shows what it does. Click, tap or type in the live view at any time to take over (to sign in, for example); the model waits until you choose Hand back or send another message. Stop ends the reply and its browser actions.</p>
+          <p>Your account has its own browser profile on the host, so sign-ins and history stay between visits and other accounts can&apos;t see them. It never uses the host owner&apos;s own Brave profile. It opens <strong>public internet sites only</strong>: never this computer, its local network or its work network. Google doesn&apos;t allow signing in to its accounts in an automated browser, so use a site&apos;s own email and password instead of &quot;Continue with Google&quot;. Passwords typed in the live view travel through this app (and the shared link&apos;s tunnel) to the host. Downloads during a reply are attached to it; others go to your Browser downloads folder on the host. Unused browsers close after 10 minutes. Starts, stops and visited domains are audited, never page contents, typed text or screenshots.</p>
+          <button type="button" className="secondary-button" disabled={clearingBrowser} onClick={() => void clearBrowser()}>{clearingBrowser ? <LoaderCircle className="spin" size={16} /> : <Trash2 size={16} />} Clear browser data</button>
+        </> : <p>{browserInfo.reason}</p>}
       </div>}
       {actor?.appRole === "superuser" && !acting && codeStatus && <div className="settings-section"><h3><FolderOpen size={16} /> Coding mode</h3><p>{codeStatus.available ? <>Available in this browser. Choose Code in the message box to work on a project folder{codeStatus.projectsRoot ? <> (new projects go in <code>{codeStatus.projectsRoot}</code>)</> : null}. The model uses this computer&apos;s own tools; every command, file change and web fetch waits for your approval, and Model Chat&apos;s data, .env files and credentials are always blocked.</> : codeStatus.reason}</p><p>Only the superuser account can use it, never while acting as someone else. {codeStatus.remoteEnabled ? "It also works through the shared link with your normal sign-in (remote coding is on); live previews still open only in a browser on this computer." : "It works only from a browser on this computer, not through the shared link."}</p></div>}
       {actor?.appRole === "superuser" && !acting && codeStatus && <div className="settings-section"><h3><ShieldCheck size={16} /> Two-step verification</h3><TwoFactorSettings status={codeStatus} api={api} onChanged={() => void api<CodingStatus>("/api/code/status").then(setCodeStatus).catch(report)} /></div>}

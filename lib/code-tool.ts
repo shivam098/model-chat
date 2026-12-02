@@ -72,12 +72,12 @@ export function previewMatches(mimeType: string, head: Buffer) {
   const detected = detectOutput(mimeType === "video/mp4" ? "x.mp4" : mimeType === "video/webm" ? "x.webm" : "x.bin", head);
   return "mimeType" in detected && detected.mimeType === mimeType;
 }
-export function codeToolInstruction(config: SandboxConfig, webSearch = false, images = false) {
+export function codeToolInstruction(config: SandboxConfig, webSearch = false, images = false, browser = false) {
   const limits = config.limits;
   const libraries = [...config.libraries, ...config.extraApt, ...config.extraPip].join(", ");
-  const others = [webSearch && "web_search", images && "image_generation"].filter(Boolean) as string[];
+  const others = [webSearch && "web_search", images && "image_generation", browser && "the browser_* tools"].filter(Boolean) as string[];
   const intro = others.length
-    ? `You have ${others.length + 1} tools: ${SANDBOX_TOOL}, ${others.join(" and ")} (described below). ${SANDBOX_TOOL} runs a complete Python 3 program in a disposable Linux sandbox. The sandbox has no internet or network access, cannot install packages, and cannot access Windows, this app, other chats, other users or any earlier run. You have no other tools, file access or shell.`
+    ? `You have these tools: ${SANDBOX_TOOL}, ${others.join(", ")} (described below). ${SANDBOX_TOOL} runs a complete Python 3 program in a disposable Linux sandbox. The sandbox has no internet or network access, cannot install packages, and cannot access Windows, this app, other chats, other users or any earlier run. You have no other tools, file access or shell.`
     : `You have exactly one tool, ${SANDBOX_TOOL}. It runs a complete Python 3 program in a disposable Linux sandbox. The sandbox has no internet or network access, cannot install packages, and cannot access Windows, this app, other chats, other users or any earlier run. You have no other tools, file access, shell or browsing.`;
   return `${intro}
 Use ${SANDBOX_TOOL} when the user asks you to create, convert, calculate, chart or animate something${images ? " (other than a picture, which image_generation makes)" : ""}, or needs exact computation. Do not use it for ordinary conversation.
