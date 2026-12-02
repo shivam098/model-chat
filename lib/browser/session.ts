@@ -133,8 +133,11 @@ export class BrowserSession {
         acceptDownloads: true,
         userAgent: userAgent(executable),
         timeout: 60_000,
-        // Keep Brave's popup blocker and Shields list updates; Playwright's extension and automation defaults otherwise stay.
-        ignoreDefaultArgs: ["--disable-popup-blocking", "--disable-component-update"],
+        // Playwright launches Chromium with --no-sandbox unless this is set: pages always run inside Brave's sandbox here.
+        chromiumSandbox: true,
+        // Keep Brave's popup blocker, Shields list updates and phishing protection, and leave out Playwright's
+        // --enable-unsafe-swiftshader: without a GPU, WebGL uses Windows' own software renderer (WARP) instead.
+        ignoreDefaultArgs: ["--disable-popup-blocking", "--disable-component-update", "--disable-client-side-phishing-detection", "--enable-unsafe-swiftshader"],
         args: [
           "--no-first-run", "--no-default-browser-check", "--disable-default-apps", "--mute-audio",
           `--proxy-server=http://127.0.0.1:${this.proxy.port}`,

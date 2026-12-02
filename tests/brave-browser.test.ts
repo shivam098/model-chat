@@ -2,10 +2,29 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { AddressInfo } from "node:net";
+import { randomUUID } from "node:crypto";
+
+/** The Windows clipboard (text and HTML), so the test can put a canary on it and give the owner theirs back afterwards. */
+const winClipboard = {
+  run(script: string) {
+    const result = spawnSync("powershell.exe", ["-NoProfile", "-STA", "-Command", `Add-Type -AssemblyName System.Windows.Forms; ${script}`], { encoding: "utf8", windowsHide: true, timeout: 30_000 });
+    if (result.status !== 0) throw new Error(result.error?.message || result.stderr);
+    return result.stdout.trim();
+  },
+  save() {
+    return JSON.parse(this.run("$c=[System.Windows.Forms.Clipboard]; @{ text = $c::GetText('UnicodeText'); html = $c::GetText('Html') } | ConvertTo-Json -Compress")) as { text: string; html: string };
+  },
+  set(text: string) { this.run(`[System.Windows.Forms.Clipboard]::SetText([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${Buffer.from(text).toString("base64")}')))`); },
+  get() { return this.run("[System.Windows.Forms.Clipboard]::GetText('UnicodeText')"); },
+  restore(saved: { text: string; html: string }) {
+    const decode = (value: string) => `[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${Buffer.from(value || "").toString("base64")}'))`;
+    this.run(`$d = New-Object System.Windows.Forms.DataObject; $t = ${decode(saved.text)}; $h = ${decode(saved.html)}; if ($t) { $d.SetText($t, 'UnicodeText') }; if ($h) { $d.SetText($h, 'Html') }; [System.Windows.Forms.Clipboard]::SetDataObject($d, $true)`);
+  },
+};
 
 /**
  * The real thing: Brave started by Model Chat, through its filtering proxy, on the public internet. Opt-in because it needs
@@ -33,14 +52,32 @@ test("real Brave: refuses this PC and private networks however they are reached,
   const audit: string[] = [];
   const store = new Store(new Database(":memory:"));
   const signal = new AbortController().signal;
+  let savedClipboard: { text: string; html: string } | undefined;
   const a = await openBrowser("user-a", "a@example.test", store, (action, outcome, reason) => audit.push(`${action} ${outcome} ${reason}`), signal);
   try {
     // The processes Model Chat started use its own profile folder; the owner's Brave profile is never on their command line.
+    const commandLines = () => process.platform === "win32"
+      ? spawnSync("powershell.exe", ["-NoProfile", "-Command", "Get-CimInstance Win32_Process -Filter \"Name='brave.exe'\" | ForEach-Object CommandLine"], { encoding: "utf8", windowsHide: true }).stdout
+      : spawnSync("ps", ["-axww", "-o", "command="], { encoding: "utf8" }).stdout;
+    const ours = commandLines().split(/\r?\n/).filter(line => line.includes(data));
+    assert.ok(ours.length > 1, "Brave runs with Model Chat's profile");
+    assert.ok(ours.every(line => !/BraveSoftware[\\/]Brave-Browser[\\/]User Data/i.test(line)), "never the owner's own profile");
+    // Brave's sandbox stays on (Playwright would add --no-sandbox), and neither the unsafe SwiftShader fallback nor disabled phishing protection is used.
+    for (const flag of ["--no-sandbox", "--enable-unsafe-swiftshader", "--disable-client-side-phishing-detection"]) {
+      assert.ok(ours.every(line => !line.includes(flag)), `no ${flag}`);
+    }
     if (process.platform === "win32") {
-      const listing = spawnSync("powershell.exe", ["-NoProfile", "-Command", "Get-CimInstance Win32_Process -Filter \"Name='brave.exe'\" | ForEach-Object CommandLine"], { encoding: "utf8", windowsHide: true }).stdout;
-      const ours = listing.split(/\r?\n/).filter(line => line.includes(data));
-      assert.ok(ours.length > 0, "Brave runs with Model Chat's profile");
-      assert.ok(ours.every(line => !/BraveSoftware[\\/]Brave-Browser[\\/]User Data/i.test(line)), "never the owner's own profile");
+      // Brave's own report: every renderer is locked down at Untrusted integrity and the GPU process runs at Low.
+      const report = await a.context.newPage();
+      try {
+        await report.goto("chrome://sandbox", { waitUntil: "load" });
+        await report.waitForTimeout(1500);
+        const rows = (await report.locator("body").innerText()).split("\n").filter(line => /\t(Renderer|GPU)\t/.test(line));
+        const renderers = rows.filter(line => /\tRenderer\t/.test(line));
+        assert.ok(renderers.length > 0, rows.join("\n"));
+        assert.ok(renderers.every(line => /\tLockdown\t/.test(line) && /Untrusted/.test(line)), renderers.join("\n"));
+        assert.ok(rows.some(line => /\tGPU\t/.test(line) && /Low/.test(line)), rows.join("\n"));
+      } finally { await report.close(); }
     }
 
     // Direct addresses, names that mean this PC, a DNS name that resolves to it, and private ranges are all refused.
@@ -139,6 +176,105 @@ test("real Brave: refuses this PC and private networks however they are reached,
     await assert.rejects(stopped, /Stopped by the user/);
     assert.ok(Date.now() - started < 5000);
 
+    // The host's clipboard never reaches a page: not by paste keys from the live view or the model, nor by the clipboard API.
+    // Brave keeps its own clipboard, which works within the browser and never changes the host's.
+    const { createBrowserTools } = await import("../lib/browser/tools");
+    const modelTools = createBrowserTools({ session: async () => a, signal });
+    const press = modelTools.find(tool => tool.name === "browser_press")!, modelClick = modelTools.find(tool => tool.name === "browser_click")!;
+    const call = (tool: typeof press, args: unknown) => (tool.handler as (args: unknown, invocation: unknown) => Promise<unknown>)(args, {});
+    const preparePastePage = async (page: typeof a.page) => {
+      await page.goto("https://example.com/", { waitUntil: "load" });
+      await page.evaluate(() => {
+        document.body.innerHTML = `<textarea id="paste" style="position:absolute;left:100px;top:100px;width:400px;height:80px"></textarea>
+          <button id="read" style="position:absolute;left:100px;top:250px;width:200px;height:40px">read</button>`;
+        const log: string[] = (window as unknown as { pasteLog: string[] }).pasteLog = [];
+        document.addEventListener("paste", event => log.push(`paste:${event.clipboardData?.getData("text") ?? ""}`));
+        document.getElementById("read")!.onclick = () => navigator.clipboard.readText().then(text => log.push(`read:${text}`), error => log.push(`read-error:${error.name}`));
+      });
+    };
+    const seen = async (page: typeof a.page) => { await page.waitForTimeout(500); return `${await page.inputValue("#paste")}|${(await page.evaluate(() => (window as unknown as { pasteLog: string[] }).pasteLog)).join(",")}`; };
+    if (process.platform === "win32") {
+      const secret = `MC-CANARY-${randomUUID()}`;
+      savedClipboard = winClipboard.save();
+      winClipboard.set(secret);
+      assert.equal(winClipboard.get(), secret);
+      await preparePastePage(a.page);
+      for (const key of ["Control+KeyV", "Control+v", "Control+Shift+KeyV", "Shift+Insert", "Meta+KeyV"]) {
+        await a.page.fill("#paste", "");
+        await a.input({ kind: "click", x: 300 / 1280, y: 140 / 800 });
+        await a.input({ kind: "key", key });
+      }
+      await a.input({ kind: "click", x: 200 / 1280, y: 270 / 800 });
+      a.setControl("model");
+      for (const key of ["Control+V", "ctrl+v", "Control+Shift+V", "Shift+Insert", "Meta+V"]) {
+        await a.page.focus("#paste");
+        await call(press, { key });
+      }
+      await call(modelClick, { x: 200, y: 270 });
+      const observed = await seen(a.page);
+      assert.ok(!observed.includes(secret), `the host clipboard reached the page: ${observed}`);
+      assert.match(observed, /read-error:NotAllowedError/);
+      assert.match(observed, /paste:/, "paste keys did reach the page (with nothing on its clipboard)");
+      // Copy and paste inside the browser work, and leave the host's clipboard alone.
+      await a.page.evaluate(() => { const field = document.getElementById("paste") as HTMLTextAreaElement; field.value = "COPIED-INSIDE"; field.focus(); field.select(); });
+      await call(press, { key: "Control+C" });
+      await a.page.evaluate(() => { const field = document.getElementById("paste") as HTMLTextAreaElement; field.value = ""; field.focus(); });
+      await call(press, { key: "Control+V" });
+      assert.equal(await a.page.inputValue("#paste"), "COPIED-INSIDE");
+      assert.equal(winClipboard.get(), secret, "the page never changes the host clipboard");
+      // Give the owner their clipboard back straight away (finally covers a failure above).
+      winClipboard.restore(savedClipboard);
+      savedClipboard = undefined;
+    }
+
+    // Under the sandbox: the live view gets frames, a page's download is saved to the account's own area (programs refused),
+    // a popup opens as a tab at the live view's size, and passkey requests go to the empty virtual authenticator.
+    a.setControl("model");
+    await a.page.goto("https://example.com/", { waitUntil: "load" });
+    const frame = await new Promise<{ type: string; data?: string }>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("no live-view frame")), 15_000);
+      const stop = a.subscribe(event => { if (event.type === "frame") { clearTimeout(timer); stop(); resolve(event); } });
+    });
+    assert.ok((frame.data?.length ?? 0) > 1000, "a JPEG frame arrived");
+    // A string, so the test runner adds no helper functions to the page's script.
+    await a.page.evaluate(`
+      document.body.innerHTML = '<button id="save" style="position:absolute;left:50px;top:50px;width:150px;height:40px">save</button>'
+        + '<button id="exe" style="position:absolute;left:50px;top:120px;width:150px;height:40px">exe</button>'
+        + '<button id="pop" style="position:absolute;left:50px;top:190px;width:150px;height:40px">pop</button>';
+      function save(name, text) { var link = document.createElement("a"); link.href = URL.createObjectURL(new Blob([text], { type: "text/plain" })); link.download = name; link.click(); }
+      document.getElementById("save").onclick = function () { save("notes.txt", "downloaded under the sandbox"); };
+      document.getElementById("exe").onclick = function () { save("setup.exe", "MZ not really a program"); };
+      document.getElementById("pop").onclick = function () { window.open("https://example.com/?popup=1", "_blank", "width=600,height=600"); };
+    `);
+    const saved = (name: string) => (readdirSync(store.media.root, { recursive: true }) as string[]).filter(file => path.basename(file) === name).map(file => path.join(store.media.root, file));
+    await a.input({ kind: "click", x: 125 / 1280, y: 70 / 800 });
+    for (let wait = 0; wait < 60 && !/Downloaded notes\.txt/.test(a.notice ?? ""); wait++) await new Promise(resolve => setTimeout(resolve, 250));
+    assert.match(a.notice ?? "", /Downloaded notes\.txt to your Browser downloads folder/);
+    const [notes] = saved("notes.txt");
+    assert.match(notes, /[\\/]Browser downloads[\\/]notes\.txt$/);
+    assert.equal(readFileSync(notes, "utf8"), "downloaded under the sandbox");
+    await a.input({ kind: "click", x: 125 / 1280, y: 140 / 800 });
+    for (let wait = 0; wait < 60 && !/setup\.exe/.test(a.notice ?? ""); wait++) await new Promise(resolve => setTimeout(resolve, 250));
+    assert.match(a.notice ?? "", /setup\.exe wasn't saved: programs and scripts/);
+    assert.deepEqual(saved("setup.exe"), [], "programs aren't downloaded");
+    const sizedPopup = a.context.waitForEvent("page", { timeout: 10_000 });
+    await a.input({ kind: "click", x: 125 / 1280, y: 210 / 800 });
+    const popupTab = await sizedPopup;
+    await popupTab.waitForLoadState("load");
+    await new Promise(resolve => setTimeout(resolve, 500));
+    assert.deepEqual(popupTab.viewportSize(), { width: 1280, height: 800 });
+    assert.equal(a.page, popupTab, "the popup becomes the live view's tab");
+    assert.match(await popupTab.evaluate(() => `${innerWidth}x${innerHeight}`), /^1280x800$/);
+    await popupTab.close();
+    const passkey = await Promise.race([new Promise<string>(resolve => setTimeout(() => resolve("still waiting after 20 s"), 20_000)), a.page.evaluate(async () => {
+      const started = Date.now();
+      try {
+        await navigator.credentials.get({ publicKey: { challenge: new Uint8Array(32), timeout: 3000, userVerification: "preferred" } });
+        return "resolved";
+      } catch (error) { return `${(error as Error).name} after ${Math.round((Date.now() - started) / 1000)}s`; }
+    })]);
+    assert.match(passkey, /^NotAllowedError after [0-9]s$/, passkey);
+
     // Figma: the sign-in page loads, and WebGL (which Figma's canvas needs) works in this headless browser.
     a.setControl("model");
     const figma = await a.page.goto("https://www.figma.com/login", { waitUntil: "load", timeout: 45_000 });
@@ -151,6 +287,8 @@ test("real Brave: refuses this PC and private networks however they are reached,
       return gl ? { version: gl.getParameter(gl.VERSION) as string, renderer: info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) as string : "" } : null;
     });
     assert.ok(webgl, "WebGL 2 is available");
+    // Without the unsafe SwiftShader fallback, Windows draws WebGL with its own software renderer (WARP) on this GPU-less PC.
+    if (process.platform === "win32") assert.doesNotMatch(webgl!.renderer, /SwiftShader/);
     if (shots) { mkdirSync(shots, { recursive: true }); await a.page.screenshot({ path: path.join(shots, "figma-login-in-brave.png") }); }
     console.log(`WebGL: ${webgl!.version} · ${webgl!.renderer}`);
 
@@ -162,6 +300,13 @@ test("real Brave: refuses this PC and private networks however they are reached,
       await b.page.goto("https://example.com/", { waitUntil: "load" });
       assert.equal(await b.page.evaluate(() => document.cookie + "|" + (localStorage.getItem("who") ?? "")), "|");
       assert.ok(!(await b.context.cookies("https://example.com")).some(cookie => cookie.name === "who"));
+      if (process.platform === "win32") {
+        // What account A copied stays in account A's browser.
+        await preparePastePage(b.page);
+        await b.page.focus("#paste");
+        await b.input({ kind: "key", key: "Control+KeyV" });
+        assert.doesNotMatch(await seen(b.page), /COPIED-INSIDE|MC-CANARY/);
+      }
     } finally { await closeBrowser("user-b", "test"); }
     await closeBrowser("user-a", "test");
     const again = await openBrowser("user-a", "a@example.test", store, () => undefined, signal);
@@ -173,6 +318,7 @@ test("real Brave: refuses this PC and private networks however they are reached,
     await closeBrowser("user-a", "test").catch(() => undefined);
     await closeBrowser("user-b", "test").catch(() => undefined);
     await new Promise<void>(done => canary.close(() => done()));
+    if (savedClipboard) winClipboard.restore(savedClipboard);
     if (process.platform === "win32") {
       // Only the processes started for this test (by their profile folder) may still be running; none should be.
       const left = spawnSync("powershell.exe", ["-NoProfile", "-Command", "Get-CimInstance Win32_Process -Filter \"Name='brave.exe'\" | ForEach-Object CommandLine"], { encoding: "utf8", windowsHide: true }).stdout;
