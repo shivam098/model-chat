@@ -11,7 +11,9 @@ import type { Readable } from "node:stream";
  * every address it resolves to must be a public internet address; it is checked again when the connection is made, against the
  * connected socket, and on every redirect. Loopback, private, link-local, CGNAT, multicast, reserved, documentation and cloud
  * metadata ranges (IPv4 and IPv6, including mapped and translated forms) and this computer's own addresses are refused, so the
- * reader can't reach this PC, Model Chat, the coding preview proxy, the WSL sandbox or the local network.
+ * reader can't reach this PC, Model Chat, the coding preview proxy, the WSL sandbox or the local network. The address must also be
+ * one this PC reaches through its default internet route (lib/network-guard.ts): ranges a VPN carries into a corporate network
+ * are refused even when they look public.
  * No cookies, stored credentials, Windows integrated authentication or proxy are used; page scripts are never run.
  */
 export const PAGE_LIMITS = { redirects: 5, bytes: 4 * 1024 * 1024, timeoutMs: 20_000, characters: 14_000 };
@@ -82,7 +84,7 @@ async function resolveAllowed(host: string, port: number, resolve: Resolver, all
   const addresses = isIP(literal) ? [{ address: literal, family: isIP(literal) }] : await resolve(literal).catch(() => { throw new PageReadError(`${host} could not be found.`); });
   if (!addresses.length) throw new PageReadError(`${host} could not be found.`);
   const refused = addresses.find(item => !allow(item.address, port));
-  if (refused) throw new PageReadError(`${host} is a local, private or reserved address, which the page reader never opens.`);
+  if (refused) throw new PageReadError(`${host} is a local, private or reserved address, or one this PC reaches only through a VPN or another network, which the page reader never opens.`);
   return addresses;
 }
 
@@ -191,7 +193,10 @@ export async function readPage(address: string, options: ReaderOptions = {}): Pr
   let url: URL;
   try { url = new URL(address.trim()); } catch { throw new PageReadError("That isn't a valid web address."); }
   const signal = AbortSignal.any([AbortSignal.timeout(options.timeoutMs ?? PAGE_LIMITS.timeoutMs), ...(options.signal ? [options.signal] : [])]);
-  const config = { resolve: options.resolve ?? systemResolve, allow: options.allow ?? ((ip: string) => isPublicAddress(ip)), signal };
+  // By default an address must also be reached through this PC's internet route, never a VPN into a corporate network.
+  const guard = options.allow ? undefined : await import("./network-guard");
+  await guard?.loadNetworkTable();
+  const config = { resolve: options.resolve ?? systemResolve, allow: options.allow ?? ((ip: string) => guard!.allowedDestination(ip)), signal };
   for (let hop = 0; ; hop++) {
     const response = await fetchOnce(url, config);
     if (response.status >= 300 && response.status < 400) {

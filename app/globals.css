@@ -127,6 +127,7 @@ kbd{display:inline-block;padding:0 4px;border:1px solid var(--line-strong);borde
 .connection-banner>span,.notice>span{flex:1}
 .connection-banner>button{padding:4px;border:0;background:transparent;color:inherit;font-size:13px;font-weight:500;text-decoration:underline;text-underline-offset:3px}
 .notice{background:var(--danger-bg);border:1px solid var(--danger-line);color:var(--danger)}
+.notice.success{background:color-mix(in srgb,var(--ok) 12%,var(--surface));border-color:var(--accent-line);color:var(--text)}
 .acting-banner{display:flex;align-items:center;flex-wrap:wrap;gap:12px;padding:12px 24px;background:var(--warn-bg);border-bottom:1px solid var(--warn-line);color:var(--warn-text)}
 .acting-banner>div{flex:1;min-width:180px}
 .acting-banner strong{display:block;font-size:14px;line-height:20px;font-weight:600}

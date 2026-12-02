@@ -122,6 +122,8 @@ export function ChatApp() {
   const [booting, setBooting] = useState(true);
   const [access, setAccess] = useState<{ registrationAllowed: boolean; tunnelMode: boolean; installAddress?: string | null }>({ registrationAllowed: false, tunnelMode: false });
   const [notice, setNotice] = useState("");
+  // A notice shown as a success (green) instead of an error: only when it is still exactly this text.
+  const [okNotice, setOkNotice] = useState("");
   const [rescanning, setRescanning] = useState(false);
   const [chats, setChats] = useState<Chat[]>([]);
   const [detail, setDetail] = useState<ChatDetail | null>(null);
@@ -951,9 +953,12 @@ export function ChatApp() {
       if (epoch !== workspaceEpoch.current) return;
       setDetail(previous => previous?.chat.id === chatId ? { ...previous, attachments: latest.attachments } : previous);
       const files = (count: number) => `${count} ${count === 1 ? "file" : "files"}`;
-      setNotice(result.relinked
+      const text = result.relinked
         ? `Found ${files(result.relinked)} moved within the media folder.${result.missing ? ` ${files(result.missing)} still missing: put ${result.missing === 1 ? "it" : "them"} back in the media folder, then rescan.` : ""}`
-        : result.missing ? `${files(result.missing)} still missing. ${result.missing === 1 ? "It isn't" : "They aren't"} anywhere in the media folder; put ${result.missing === 1 ? "it" : "them"} back, then rescan.` : "Nothing is missing from the media folder.");
+        : result.missing ? `${files(result.missing)} still missing. ${result.missing === 1 ? "It isn't" : "They aren't"} anywhere in the media folder; put ${result.missing === 1 ? "it" : "them"} back, then rescan.` : "Nothing is missing from the media folder.";
+      // Everything found (or nothing missing) is good news; files still missing keep the warning style.
+      setOkNotice(result.missing ? "" : text);
+      setNotice(text);
     } catch (error) { if (epoch === workspaceEpoch.current) report(error); }
     finally { setRescanning(false); }
   }
@@ -1136,7 +1141,7 @@ export function ChatApp() {
       </header>
       {acting && <div className="acting-banner" role="status"><div><strong>Acting as {user.name}</strong><span>{user.email} · Signed in as {actor?.email}. Actions are audited.</span></div><button onClick={() => void returnToSelf()} disabled={locked}>Return to my workspace</button>{(busy || remoteBusy) && <small>Stop the current reply before returning.</small>}</div>}
       {connectionError && <div className="connection-banner" role="status"><ShieldCheck size={16} /><span>{connectionError}</span><button onClick={() => setSettings(true)}>Setup</button></div>}
-      {notice && <div className="notice" role="alert"><span>{notice}</span><IconButton label="Dismiss message" onClick={() => setNotice("")}><X size={16} /></IconButton></div>}
+      {notice && <div className={`notice ${notice === okNotice ? "success" : ""}`} role={notice === okNotice ? "status" : "alert"}><span>{notice}</span><IconButton label="Dismiss message" onClick={() => setNotice("")}><X size={16} /></IconButton></div>}
       <div className="conversation-wrap">
       <div className="conversation" ref={scroller} onScroll={() => {
         const node = scroller.current;

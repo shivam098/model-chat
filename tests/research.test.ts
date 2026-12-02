@@ -9,6 +9,7 @@ import { AccessService } from "../lib/access";
 import { replyReasoningEffort, safeSessionConfig, modelLevels, type ReplyInput } from "../lib/copilot";
 import { nearestLevel } from "../lib/thinking";
 import { htmlToText, isPublicAddress, readPage, PageReadError } from "../lib/page-reader";
+import { allowedDestination, BlockedDestination, blockedHostname, resolveDestination, setNetworkTable } from "../lib/network-guard";
 import { beginResearch, cancelResearch, finalizeReport, parsePlan, researchAllowed, startResearch, RESEARCH_CAPS } from "../lib/research";
 import { systemInstruction } from "../lib/context";
 
@@ -83,6 +84,19 @@ test("page reader: only public addresses, checked after DNS and on every redirec
     assert.match(page.text, /Banker's lamps date from 1901/);
     assert.doesNotMatch(page.text, /alert|Menu|Footer/);
   } finally { await new Promise<void>(done => server.close(() => done())); }
+});
+test("outbound fetches reach only addresses this PC routes to the internet: never a VPN-carried range, another network or a corporate name", async () => {
+  // Interface 6 is the internet adapter (default route); interface 41 is a VPN that carries public-looking ranges into a corporate network.
+  setNetworkTable(["0.0.0.0/0 6 gateway", "10.26.0.0/16 6 onlink", "204.79.197.215/32 6 gateway", "207.46.0.0/16 41 onlink", "209.199.0.0/16 41 gateway", "52.96.0.0/14 6 onlink"], ["corp.example.com"]);
+  try {
+    for (const address of ["8.8.8.8", "140.82.112.3", "204.79.197.215", "::ffff:8.8.8.8"]) assert.equal(allowedDestination(address), true, address);
+    for (const address of ["207.46.13.1", "209.199.5.5", "::ffff:207.46.13.1", "52.96.1.1", "10.26.2.182", "127.0.0.1", "2606:4700::1111"]) assert.equal(allowedDestination(address), false, address);
+    for (const host of ["intranet", "build.corp.example.com", "corp.example.com", "printer.local", "localhost", "p-1.localhost", "svc.internal"]) assert.equal(blockedHostname(host), true, host);
+    for (const host of ["figma.com", "learn.microsoft.com", "example.com", "8.8.8.8"]) assert.equal(blockedHostname(host), false, host);
+    // The page reader refuses a VPN-carried address before connecting.
+    await assert.rejects(readPage("http://vpn-only.example/", { resolve: async () => [{ address: "207.46.13.1", family: 4 }] }), /only through a VPN or another network/);
+    await assert.rejects(resolveDestination("build.corp.example.com"), BlockedDestination);
+  } finally { setNetworkTable(null); }
 });
 
 test("research plans parse safely, reports cite only pages that were read, and the web-reading instruction replaces 'cannot browse'", () => {

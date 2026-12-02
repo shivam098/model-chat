@@ -86,7 +86,7 @@ test("uploads land in the chat's media folder; moved files show as missing until
   await placeholder.scrollIntoViewIfNeeded();
   await shot(page, "02-missing-mobile");
   await placeholder.getByRole("button", { name: "Rescan media folder" }).click();
-  await expect(page.locator(".notice")).toContainText("Found 1 file moved within the media folder.");
+  await expect(page.locator(".notice.success")).toContainText("Found 1 file moved within the media folder.");
   const image = reply.locator(".gen-image img").first();
   await expect(image).toBeVisible();
   await expect.poll(() => image.evaluate(element => (element as HTMLImageElement).naturalWidth)).toBe(640);
@@ -101,7 +101,7 @@ test("uploads land in the chat's media folder; moved files show as missing until
   expect(readFileSync(media(`${email}/Deleted chats/${day} Sunset sketch/palette.txt`), "utf8")).toBe("orange, gold");
   expect(existsSync(media(`${email}/${day} Sunset sketch`))).toBe(false);
   expect(readFileSync(media(`${email}/Sorted/orange sunset.png`)).equals(picture)).toBe(true);
-  await expect.poll(() => existsSync(media("index.csv")) ? readFileSync(media("index.csv"), "utf8") : "", { timeout: 10_000 })
+  await expect.poll(() => existsSync(media("index.csv")) ? readFileSync(media("index.csv"), "utf8") : "", { timeout: 30_000, intervals: [500, 1000, 2000] })
     .toMatch(new RegExp(`Sunset sketch,${day},Deleted chat,Generated,palette\\.txt`));
   const index = readFileSync(media("index.csv"), "utf8");
   expect(index).toContain(`Active,Uploaded,trip notes.txt,text/plain,${notes.length}`);

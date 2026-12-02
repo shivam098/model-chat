@@ -350,13 +350,13 @@ export class MediaStore {
     }
   }
 
-  scheduleIndex() {
+  scheduleIndex(delay = 1500) {
     if (this.indexTimer) return;
     this.indexTimer = setTimeout(() => {
       this.indexTimer = undefined;
       if (!this.db.open) return;
       try { this.writeIndex(); } catch (error) { console.error("[model-chat] Media index not updated:", errorCode(error)); }
-    }, 1500);
+    }, delay);
     this.indexTimer.unref?.();
   }
   indexRows(): IndexRow[] {
@@ -403,11 +403,14 @@ tr.account th{background:#f6f8fa;font-size:15px;padding-top:14px}tr.deleted td{c
 ${body}
 </tbody></table></body></html>
 `;
+    let replaced = true;
     for (const [name, content] of [["index.csv", `\ufeff${csv}\r\n`], ["index.html", page]] as const) {
       const temp = path.join(this.root, `.${name}.${randomUUID()}.tmp`);
       try { writeFileSync(temp, content, { mode: 0o600 }); renameSync(temp, path.join(this.root, name)); }
-      catch (error) { rmSync(temp, { force: true }); console.error(`[model-chat] ${name} not updated:`, errorCode(error)); }
+      catch (error) { replaced = false; rmSync(temp, { force: true }); console.error(`[model-chat] ${name} not updated:`, errorCode(error)); }
     }
+    // Windows won't replace a file that is open (for example index.csv in Excel); try again until it can.
+    if (!replaced) this.scheduleIndex(5000);
   }
 
   /**
