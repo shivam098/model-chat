@@ -98,6 +98,12 @@ class Listener:
         self.tokenizers = {lang: Tokenizer(self.model.hf_tokenizer, True, task="transcribe", language=lang) for lang in ("en", "hi")}
         self.suppress = get_suppressed_tokens(self.tokenizers["en"], [-1])
         self.vad = VadOptions(min_silence_duration_ms=500, speech_pad_ms=200, max_speech_duration_s=28)
+        # Speech shorter than this is decoded in both languages (see dual_language). Off by default: it missed the accuracy
+        # bar (short Hindi 75 %, short English 89.6 % correct) and adds a median 0.13 s to those turns.
+        dual = stt.get("dualDecodeSeconds", 0)
+        if dual is not None and (not isinstance(dual, (int, float)) or isinstance(dual, bool) or not 0 <= dual <= 10):
+            raise VoiceError("stt.dualDecodeSeconds must be a number from 0 to 10.")
+        self.dual_seconds = float(dual or 0)
 
     def encode(self, speech):
         import numpy as np
@@ -118,8 +124,8 @@ class Listener:
         context = " ".join((context or "").split())[-400:]
         return " ".join(part for part in (HINGLISH_PROMPT if language == "hi" else "", context) if part)
 
-    def decode(self, encoder_output, language, prompt, seconds=30.0):
-        from faster_whisper.transcribe import get_compression_ratio
+    def generate(self, encoder_output, language, prompt, seconds, temperature=0.0):
+        """One decoding attempt: (text, average log-probability per token, no-speech probability)."""
         tokenizer = self.tokenizers[language]
         tokens = []
         if prompt:
@@ -127,16 +133,20 @@ class Listener:
         tokens += [*tokenizer.sot_sequence, tokenizer.no_timestamps]
         # About three times normal speech; Devanagari needs more tokens per second. Bounds runaway loops and their latency.
         max_length = min(448, len(tokens) + int(10 + seconds * (30 if language == "hi" else 12)))
+        options = {"beam_size": self.beam} if temperature == 0 else {"beam_size": 1, "sampling_topk": 0, "sampling_temperature": temperature}
+        result = self.model.model.generate(encoder_output, [tokens], max_length=max_length, return_scores=True, return_no_speech_prob=True,
+                                           suppress_blank=True, suppress_tokens=self.suppress, **options)[0]
+        ids = result.sequences_ids[0]
+        return collapse_repeats(tokenizer.decode(ids).strip()), result.scores[0] * len(ids) / (len(ids) + 1), result.no_speech_prob
+
+    def decode(self, encoder_output, language, prompt, seconds=30.0, first=None):
+        from faster_whisper.transcribe import get_compression_ratio
         best = None
-        # Greedy/beam first; one sampled retry only when the result loops or is very unsure (Whisper's fallback, shortened).
+        # Greedy/beam first (or the attempt already made); one sampled retry only when the result loops or is very unsure
+        # (Whisper's fallback, shortened).
         for temperature in (0.0, 0.4):
-            options = {"beam_size": self.beam} if temperature == 0 else {"beam_size": 1, "sampling_topk": 0, "sampling_temperature": temperature}
-            result = self.model.model.generate(encoder_output, [tokens], max_length=max_length, return_scores=True, return_no_speech_prob=True,
-                                               suppress_blank=True, suppress_tokens=self.suppress, **options)[0]
-            ids = result.sequences_ids[0]
-            text = collapse_repeats(tokenizer.decode(ids).strip())
-            average = result.scores[0] * len(ids) / (len(ids) + 1)
-            if result.no_speech_prob > 0.6 and average < -1:
+            text, average, no_speech = first if first and not temperature else self.generate(encoder_output, language, prompt, seconds, temperature)
+            if no_speech > 0.6 and average < -1:
                 return ""
             candidate = (get_compression_ratio(text) <= 2.4, average, text)
             best = max(best, candidate) if best else candidate
@@ -144,23 +154,37 @@ class Listener:
                 break
         return best[2]
 
+    def dual_language(self, encoder_output, context, seconds):
+        """Decodes short speech both ways. A Hindi version with no Devanagari means English was spoken; otherwise the
+        version with the higher average token log-probability wins (chosen on 349 short samples, 2026-12-04)."""
+        attempts = {language: self.generate(encoder_output, language, self.prompt_text(language, context), seconds) for language in ("en", "hi")}
+        if not DEVANAGARI.search(attempts["hi"][0]):
+            return "en", attempts["en"]
+        return ("hi", attempts["hi"]) if attempts["hi"][1] > attempts["en"][1] else ("en", attempts["en"])
+
     def speech(self, audio):
         from faster_whisper.vad import collect_chunks, get_speech_timestamps
         chunks = get_speech_timestamps(audio, self.vad)
         return [piece for piece in collect_chunks(audio, chunks, max_duration=28)[0] if len(piece) >= 1600] if chunks else []
 
     def transcribe_audio(self, audio, context="", previous=None):
-        texts, language, probability, biased = [], None, 0.0, False
+        texts, language, probability, biased, dual = [], None, 0.0, False, False
         for piece in self.speech(audio):
             encoder_output = self.encode(piece)
+            seconds, first = len(piece) / 16000, None
             if language is None:
                 language, probability = self.detect(encoder_output)
-                if previous and language != previous and len(piece) / 16000 < WEAK_DETECTION_SECONDS[language]:
+                if seconds < self.dual_seconds:
+                    chosen, first = self.dual_language(encoder_output, context, seconds)
+                    probability, dual = probability if chosen == language else 1 - probability, True
+                    language = chosen
+                elif previous and language != previous and seconds < WEAK_DETECTION_SECONDS[language]:
                     language, probability, biased = previous, 1 - probability, True
-            text = self.decode(encoder_output, language, self.prompt_text(language, " ".join([context, *texts])), len(piece) / 16000)
+            text = self.decode(encoder_output, language, self.prompt_text(language, " ".join([context, *texts])), seconds, first)
             if text:
                 texts.append(text)
-        return {"text": " ".join(texts), "language": language, "languageProbability": round(probability, 3), "languageBiased": biased}
+        return {"text": " ".join(texts), "language": language, "languageProbability": round(probability, 3), "languageBiased": biased,
+                "dualDecoded": dual}
 
     def warm_up(self):
         import numpy as np

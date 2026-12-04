@@ -1,9 +1,11 @@
 import { test, expect, chromium, type Browser, type Page } from "@playwright/test";
+import Database from "better-sqlite3";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { chooseThinking, modelButton } from "./helpers";
+import { Store } from "../../lib/store";
 
 /**
  * Voice mode end to end with Chromium's fake microphone and camera: real local speech (Whisper and Kokoro on this PC) and real
@@ -181,6 +183,42 @@ test("voice mode: talking over a reply interrupts it, and a dropped connection r
   } finally { await browser.close(); }
 });
 
+test("read aloud speaks a reply with the host's voice and speed from voice settings, and stops", async () => {
+  test.setTimeout(3 * 60_000);
+  const browser = await launch(wav("silent", [silence(5)]), false);
+  try {
+    const { page, errors } = await open(browser);
+    // A saved reply, made directly in the server's database (no Copilot request).
+    const userId = (await (await page.request.get("/api/account")).json()).user.id as string;
+    const chat = (await (await page.request.post("/api/chats", { headers: { origin: new URL(base).origin, "x-model-chat-subject": userId } })).json()).chat as { id: string };
+    const db = new Database(path.join(serverData, "model-chat.db"));
+    try {
+      const store = new Store(db);
+      const turn = store.beginTurn(userId, chat.id, "Tell me about Paris.", MODEL, []);
+      store.saveReply(userId, chat.id, turn.assistant.id, "Paris is the capital of France. It sits on the Seine. Its museums are famous around the world. आज वहाँ धूप है।", "complete");
+    } finally { db.close(); }
+    await page.evaluate(`localStorage.setItem("modelchat:voice", JSON.stringify({ voice: "male-1", speed: 1.2 }))`);
+    await page.goto(`/?chat=${chat.id}`);
+    const button = page.getByRole("button", { name: "Read aloud" }).first();
+    await expect(button).toBeEnabled();
+    const request = page.waitForRequest(item => item.url().endsWith("/speak") && item.method() === "POST");
+    const response = page.waitForResponse(item => item.url().endsWith("/speak"));
+    await button.click();
+    expect((await request).postDataJSON()).toEqual({ voice: "male-1", speed: 1.2 });
+    expect((await response).status()).toBe(200);
+    const stop = page.getByRole("button", { name: "Stop reading" });
+    await expect(stop).toHaveAttribute("aria-pressed", "true");
+    await page.waitForTimeout(1500);
+    await stop.click();
+    await expect(page.getByRole("button", { name: "Read aloud" }).first()).toHaveAttribute("aria-pressed", "false");
+    // Account & connection offers the same voice and speed as voice chat's settings.
+    await page.getByRole("button", { name: /Account & connection/ }).first().click();
+    await expect(page.getByLabel("Voice for Read aloud and voice chat")).toHaveValue("male-1");
+    await page.getByLabel("Voice for Read aloud and voice chat").scrollIntoViewIfNeeded();
+    await shot(page, "10-desktop-read-aloud-voice-setting");
+    expect(errors).toEqual([]);
+  } finally { await browser.close(); }
+});
 test("voice mode: a pause mid-sentence starts the reply early, but talking on cancels it; only the whole sentence is answered and saved", async () => {
   test.setTimeout(5 * 60_000);
   // Speech with the voice's own lead-in and tail removed, so the gap between the two halves is exactly as long as intended.

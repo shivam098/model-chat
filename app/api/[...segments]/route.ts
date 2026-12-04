@@ -22,7 +22,10 @@ import { webSearchStatus } from "@/lib/web-search";
 import { beginResearch, cancelResearch, researchAllowed, startResearch } from "@/lib/research";
 import { THINKING_LEVELS, type ThinkingLevel } from "@/lib/thinking";
 import { handleVoiceApi, VOICE_ACTING, type PrepareVoiceTurn, type SpeculateVoiceTurn } from "@/lib/voice/routes";
-import { voiceSession, type VoicePlan } from "@/lib/voice/session";
+import { voiceSession, warmInBackground } from "@/lib/voice/session";
+import { readAloud } from "@/lib/voice/read-aloud";
+import { voiceAvailability } from "@/lib/voice/worker";
+import { discardPrewarm, discardSessionPrewarms, prewarm, takePrewarmed, type PreparedReply, type ReplyPlan } from "@/lib/prewarm";
 import { accepted, Speculation } from "@/lib/voice/speculation";
 import { VOICE_STYLE } from "@/lib/voice/speech-text";
 import { voiceTurn } from "@/lib/voice/turn";
@@ -69,7 +72,8 @@ function afterAcceptance(tool: Tool, input: () => ReplyInput): Tool {
   return { ...tool, handler: async (...args: Parameters<NonNullable<Tool["handler"]>>) => { await accepted(input()); return handler(...args); } } as Tool;
 }
 type ModelInfo = Awaited<ReturnType<typeof listModels>>[number];
-const voicePlanKey = (chatId: string, model: string, thinking: ThinkingLevel | undefined, web: boolean) => JSON.stringify([chatId, model, thinking ?? null, web]);
+/** What a session started early must match: the chat, model, thinking level and web search. */
+const planKey = (chatId: string, model: string, thinking: ThinkingLevel | undefined, web: boolean) => JSON.stringify([chatId, model, thinking ?? null, web]);
 
 async function handle(request: Request, routeContext: RouteContext): Promise<Response> {
   let access: AccessContext | null = null;
@@ -124,6 +128,7 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
         if (access?.delegationId) security.record(access, "acting.stop", access.subject.id, "allowed", "logout", true);
         security.logout(session.user.id, session.session.id);
         stopSessionReplies(session.session.id);
+        discardSessionPrewarms(session.session.id);
       }
       return response;
     }
@@ -217,8 +222,8 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
       streamSecurity.accepted(userMessageId, assistantId);
       guard.record(ctx, "message.edit", userMessageId, "allowed", `new version of ${editOf}`);
     } };
-    // A text message, or (with `voice`) a spoken turn, whose plan fixes its tools and web search so that a session started early can serve it.
-    const buildReply = async (chatId: string, body: ReplyRequest, voice?: { plan: VoicePlan; prepared?: PreparedSession }) => {
+    // A text message or (`voice`) a spoken turn. With a plan, the plan fixes its tools and web search, so a session started early can serve it.
+    const buildReply = async (chatId: string, body: ReplyRequest, planned?: { plan: ReplyPlan; prepared?: PreparedSession; voice?: boolean }) => {
       if (new Set(body.fileIds).size !== body.fileIds.length) throw new AppError(400, "Repeated file IDs are not allowed.");
       if (body.browser && ctx.delegationId) { guard.record(ctx, "browser.request", chatId, "denied", "acting", true); throw new AppError(403, "The browser isn't available while acting as another user."); }
       if (body.browser && !browserAvailability().available) throw new AppError(503, INSTALL_BRAVE);
@@ -234,15 +239,19 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
         { ...edit, summaryModel: chooseSummaryModel(models, model), record: (action, id, outcome, reason) => guard.record(ctx, action, id, outcome, reason, true) });
       const sandbox = sandboxConfig();
       // Decided on the server for this turn: the owner's own chats by default, never while acting as another user.
-      const web = voice ? voice.plan.web : webSearchStatus(ctx, guard).enabled;
+      const web = planned ? planned.plan.web : webSearchStatus(ctx, guard).enabled;
       // Copilot's image tool follows the web search setting; the account's catalog says whether its image model is available.
-      const imageGeneration = voice ? voice.plan.imageGeneration : web ? await imageAccess() : undefined;
+      const imageGeneration = planned ? planned.plan.imageGeneration : web ? await imageAccess() : undefined;
       guard.check(ctx);
       // The code runner and (when switched on) the browser tools, with one instruction describing exactly the tools offered.
-      const base: ReplyRunner = input => {
-        if (voice) {
-          voice.plan.bind(input);
-          return turn.runner({ ...input, tools: voice.plan.tools.length ? voice.plan.tools : undefined, toolInstruction: voice.plan.toolInstruction, style: VOICE_STYLE, prepared: voice.prepared });
+      const base: ReplyRunner = async input => {
+        if (planned) {
+          const { plan, prepared } = planned;
+          plan.bind(input);
+          // A session started early that this reply didn't take (its configuration differed) is closed with it.
+          try { await turn.runner({ ...input, tools: plan.tools.length ? plan.tools : undefined, toolInstruction: plan.toolInstruction, style: plan.style, prepared }); }
+          finally { if (prepared && !prepared.claimed()) void prepared.close(); }
+          return;
         }
         const browserTools = input.tools ?? [];
         const tools = [...(sandbox ? [createCodeTool({
@@ -314,12 +323,12 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
       };
       // Starts it as the chat's reply: with its own runner, or (voice mode) one adopting the reply started speculatively at the pause.
       const stream = (run: ReplyRunner = runner, signal: AbortSignal = request.signal) => createChatStream(store, user.id, chatId, body.content, body.model, body.fileIds, turn.prompt, run, signal,
-        editSecurity(edit?.editOf), undefined, { thinking: replyReasoningEffort(model, body.thinking) ?? null, edit, voice: Boolean(voice) });
+        editSecurity(edit?.editOf), undefined, { thinking: replyReasoningEffort(model, body.thinking) ?? null, edit, voice: Boolean(planned?.voice) });
       return { prompt: turn.prompt, runner, stream, model };
     };
-    // Voice mode: a spoken turn's plan (its tools, web search and thinking level), worked out when the user starts speaking so that
-    // its Copilot session can start then. The code runner's tool exists before its reply, so it follows the reply it is bound to.
-    const makeVoicePlan = async (chatId: string, model: ModelInfo, thinking: ThinkingLevel | undefined, wantWeb: boolean): Promise<VoicePlan> => {
+    // A reply's plan (its tools, web search and thinking level), worked out when the user starts speaking (voice mode) or typing, so
+    // that its Copilot session can start then. The code runner's tool exists before its reply, so it follows the reply it is bound to.
+    const makeReplyPlan = async (chatId: string, model: ModelInfo, thinking: ThinkingLevel | undefined, wantWeb: boolean, style?: string): Promise<ReplyPlan> => {
       const web = wantWeb && webSearchStatus(ctx, guard).enabled;
       const imageGeneration = web ? await imageAccess() : undefined;
       const sandbox = sandboxConfig();
@@ -331,10 +340,15 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
         onAttachments: () => bound.input?.onAttachments?.(), audit: (action, objectId, outcome, reason) => guard.record(ctx, action, objectId, outcome, reason, true),
       }), reply)] : [];
       return {
-        key: voicePlanKey(chatId, model.id, thinking, wantWeb), web, imageGeneration, tools,
+        web, imageGeneration, tools, style,
         toolInstruction: sandbox ? codeToolInstruction(sandbox, web, imageGeneration === "available", false) : undefined,
         reasoningEffort: replyReasoningEffort(model, thinking), bind: input => { bound.input = input; },
       };
+    };
+    const startPlanned = async (chatId: string, model: ModelInfo, thinking: ThinkingLevel | undefined, wantWeb: boolean, style?: string): Promise<PreparedReply> => {
+      const plan = await makeReplyPlan(chatId, model, thinking, wantWeb, style);
+      return { plan, session: await prepareSession({ model: model.id, tools: plan.tools, toolInstruction: plan.toolInstruction,
+        reasoningEffort: plan.reasoningEffort, webSearch: plan.web, imageGeneration: plan.imageGeneration, style: plan.style }) };
     };
     const prepareVoiceTurn: PrepareVoiceTurn = async (vs, input) => {
       const chat = store.chat(user.id, input.chatId);
@@ -342,11 +356,7 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
       const model = (await listModels()).find(m => m.id === input.model);
       if (!model) return;
       // Each prepared session has its own plan, so its tools follow only the reply that takes it.
-      vs.prepare(voicePlanKey(input.chatId, model.id, input.thinking, input.web), async () => {
-        const plan = await makeVoicePlan(input.chatId, model, input.thinking, input.web);
-        return { plan, session: await prepareSession({ model: model.id, tools: plan.tools, toolInstruction: plan.toolInstruction,
-          reasoningEffort: plan.reasoningEffort, webSearch: plan.web, imageGeneration: plan.imageGeneration, style: VOICE_STYLE }) };
-      });
+      vs.prepare(planKey(input.chatId, model.id, input.thinking, input.web), () => startPlanned(input.chatId, model, input.thinking, input.web, VOICE_STYLE));
     };
     /** What a reply's prompt was built from: the conversation shown and the chat's files. A speculative reply is used only if it hasn't changed. */
     const historyMark = (chatId: string) => JSON.stringify([
@@ -359,7 +369,7 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
       if (input.assistantMessageId) store.setContextNote(user.id, chatId, input.assistantMessageId, note);
     } });
     const speculateVoiceTurn: SpeculateVoiceTurn = (vs, turn, seq, input) => {
-      const key = voicePlanKey(input.chatId, input.model, input.thinking, input.web);
+      const key = planKey(input.chatId, input.model, input.thinking, input.web);
       vs.speculate(turn, seq, key, async content => {
         guard.check(ctx);
         if (store.chat(user.id, input.chatId).mode === "code") return null;
@@ -368,8 +378,8 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
         // It takes the session started at the first sound; if it's discarded, the voice session starts another (see refill).
         const prepared = await vs.takePrepared(key);
         try {
-          const plan = prepared?.plan ?? await makeVoicePlan(input.chatId, model, input.thinking, input.web);
-          const built = await buildReply(input.chatId, { content, model: model.id, thinking: input.thinking, fileIds: [], browser: false, keepFileIds: [] }, { plan, prepared: prepared?.session });
+          const plan = prepared?.plan ?? await makeReplyPlan(input.chatId, model, input.thinking, input.web, VOICE_STYLE);
+          const built = await buildReply(input.chatId, { content, model: model.id, thinking: input.thinking, fileIds: [], browser: false, keepFileIds: [] }, { plan, prepared: prepared?.session, voice: true });
           const speculation = new Speculation({ model: model.id, prompt: built.prompt, authorize: () => { guard.check(ctx); } }, built.runner, () => { void prepared?.session.close(); });
           speculation.mark = historyMark(input.chatId);
           speculation.prepared = prepared?.session;
@@ -446,7 +456,22 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
       startResearch({ store, guard }, ctx, chatId, researchId, plan);
       return Response.json({ ok: true });
     }
-    const startReply = async (body: ReplyRequest) => (await buildReply(chatId, body)).stream();
+    // Text chat: the session started when typing began (see prewarm) serves this message if its chat, model, thinking and web still match.
+    const prewarmOwner = `${ctx.sessionId}:${user.id}`;
+    const startReply = async (body: ReplyRequest) => {
+      if (body.browser) { discardPrewarm(prewarmOwner); return (await buildReply(chatId, body)).stream(); }
+      const prewarmed = await takePrewarmed(prewarmOwner, planKey(chatId, body.model, body.thinking, webSearchStatus(ctx, guard).enabled));
+      try { return (await buildReply(chatId, body, prewarmed && { plan: prewarmed.plan, prepared: prewarmed.session })).stream(); }
+      catch (error) { void prewarmed?.session.close(); throw error; }
+    };
+    if (s.length === 3 && s[2] === "prewarm" && method === "POST") {
+      const body = await readJson(request, z.object({ model: z.string().min(1).max(128), thinking: z.enum(THINKING_LEVELS).optional() }).strict());
+      const model = chat.mode === "code" ? undefined : (await listModels()).find(m => m.id === body.model);
+      if (!model) return Response.json({ started: false });
+      guard.check(ctx);
+      const web = webSearchStatus(ctx, guard).enabled;
+      return Response.json({ started: prewarm(prewarmOwner, planKey(chatId, model.id, body.thinking, web), () => startPlanned(chatId, model, body.thinking, true)) });
+    }
     if (s.length === 3 && s[2] === "messages" && method === "POST") {
       const body = await readJson(request, z.object({
         content: z.string().trim().min(1, "Write a message first.").max(LIMITS.inputCharacters),
@@ -459,6 +484,19 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
       }).strict(), MESSAGE_BODY_BYTES);
       return await startReply(body);
     }
+    // Read aloud with voice mode's local voices (the browser's own voices are used while acting, or where the engine isn't set up).
+    if (s.length === 5 && s[2] === "messages" && s[4] === "speak" && method === "POST") {
+      if (ctx.delegationId) { guard.record(ctx, "voice.read", chatId, "denied", "acting", true); throw new AppError(403, VOICE_ACTING); }
+      const availability = voiceAvailability();
+      if (!availability.available) throw new AppError(503, availability.reason);
+      const messageId = z.uuid().parse(s[3]);
+      const body = await readJson(request, z.object({ voice: z.string().min(1).max(64), speed: z.number().min(0.7).max(1.4).default(1) }).strict());
+      const item = store.messages(user.id, chatId).find(message => message.id === messageId && message.role === "assistant");
+      if (!item) throw new AppError(404, "Message not found.");
+      guard.record(ctx, "voice.read", messageId, "allowed", null, true);
+      warmInBackground();
+      return readAloud(item.content, body.voice, body.speed, request.signal);
+    }
     // A spoken turn from voice mode: transcribe it on this computer, then reply as usual and speak the reply as it is written.
     if (s.length === 3 && s[2] === "voice" && method === "POST") {
       if (ctx.delegationId) { guard.record(ctx, "voice.request", chatId, "denied", "acting", true); throw new AppError(403, VOICE_ACTING); }
@@ -469,6 +507,8 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
         voice: z.string().min(1).max(64), speed: z.number().min(0.7).max(1.4).default(1),
         // The camera's or screen's current frame, a JPEG (base64), when one is on.
         frame: z.string().max(VOICE_FRAME_BASE64).optional(), frameSource: z.enum(["camera", "screen"]).default("camera"),
+        // When it was taken, in the user's own time (the file is named after it); the host's UTC time if absent.
+        frameTaken: z.string().regex(/^\d{4}-\d{2}-\d{2} \d{2}-\d{2}-\d{2}$/).optional(),
       }).strict(), VOICE_FRAME_BASE64 + 4096);
       const vs = voiceSession(body.session, user.id, ctx.sessionId);
       store.assertIdle(user.id, chatId);
@@ -490,14 +530,14 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
           const { default: sharp } = await import("sharp");
           const analysis = await sharp(bytes, { limitInputPixels: 40_000_000, failOn: "error" }).timeout({ seconds: 10 }).rotate()
             .resize(2048, 2048, { fit: "inside", withoutEnlargement: true }).flatten({ background: "white" }).jpeg({ quality: 85 }).toBuffer();
-          const stamp = new Date().toISOString().replace(/T/, " ").replace(/:/g, "-").slice(0, 19);
+          const stamp = body.frameTaken ?? new Date().toISOString().replace(/T/, " ").replace(/:/g, "-").slice(0, 19);
           const id = uploads.storeVoiceFrame(ctx, chatId, `${body.frameSource === "screen" ? "Screen" : "Camera"} ${stamp}.jpg`, bytes, analysis,
             `${body.frameSource === "screen" ? "Shared screen" : "Camera"} picture taken during a voice-mode turn.`);
           guard.record(ctx, "voice.frame", id, "allowed", body.frameSource, true);
           return [id];
         },
         reply: async (content, fileIds) => {
-          const key = voicePlanKey(chatId, model.id, thinking, body.web);
+          const key = planKey(chatId, model.id, thinking, body.web);
           const speculation = await vs.takeSpeculation(body.turn, body.seq, key, content);
           if (speculation && !body.frame && !fileIds.length && speculation.mark === historyMark(chatId)) {
             try {
@@ -511,8 +551,8 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
           }
           speculation?.discard();
           const prepared = await vs.takePrepared(key);
-          const plan = prepared?.plan ?? await makeVoicePlan(chatId, model, thinking, body.web);
-          const response = (await buildReply(chatId, { content, model: model.id, thinking, fileIds, browser: false, keepFileIds: [] }, { plan, prepared: prepared?.session })).stream();
+          const plan = prepared?.plan ?? await makeReplyPlan(chatId, model, thinking, body.web, VOICE_STYLE);
+          const response = (await buildReply(chatId, { content, model: model.id, thinking, fileIds, browser: false, keepFileIds: [] }, { plan, prepared: prepared?.session, voice: true })).stream();
           return { response, prewarmed: () => Boolean(prepared?.session.claimed()), release: () => { void prepared?.session.close(); }, speculations: vs.speculations(body.turn) };
         },
         audit: (outcome, reason) => guard.record(ctx, "voice.turn", chatId, outcome, reason, true),

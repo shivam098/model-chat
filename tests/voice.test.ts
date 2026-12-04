@@ -319,3 +319,59 @@ test("voice sessions start at most one speculative reply per pause; more audio, 
     assert.equal(await session.takeSpeculation(third, 0, "key", "heard 640"), undefined);
   } finally { closeVoiceSession(session.id); setVoiceEngine(null); }
 });
+
+test("typing starts one session per sign-in: a send with the same chat, model, thinking and web takes it; anything else closes it", async () => {
+  const { prewarm, takePrewarmed, discardSessionPrewarms } = await import("../lib/prewarm");
+  const closed: string[] = [];
+  const made = (name: string) => async () => ({ plan: { web: false, tools: [], bind: () => undefined }, session: { close: async () => { closed.push(name); }, claimed: () => false } as never });
+  assert.equal(prewarm("s1:alice", "chat-a|m", made("first")), true);
+  assert.equal(prewarm("s1:alice", "chat-a|m", made("again")), false, "typing on doesn't start another");
+  assert.equal(prewarm("s1:alice", "chat-b|m", made("second")), true, "another chat replaces it");
+  await new Promise(resolve => setTimeout(resolve, 5));
+  assert.deepEqual(closed, ["first"]);
+  assert.equal(await takePrewarmed("s1:alice", "chat-b|other-model"), undefined, "a different model doesn't use it");
+  await new Promise(resolve => setTimeout(resolve, 5));
+  assert.deepEqual(closed, ["first", "second"]);
+  prewarm("s1:alice", "chat-c|m", made("third"));
+  const taken = await takePrewarmed("s1:alice", "chat-c|m");
+  assert.ok(taken, "the matching send takes it");
+  assert.equal(await takePrewarmed("s1:alice", "chat-c|m"), undefined, "only once");
+  prewarm("s1:bob", "chat-d|m", made("bob"));
+  prewarm("s2:alice", "chat-e|m", made("other sign-in"));
+  discardSessionPrewarms("s1");
+  await new Promise(resolve => setTimeout(resolve, 5));
+  assert.deepEqual(closed.slice(2), ["bob"], "sign-out closes only that sign-in's sessions");
+  discardSessionPrewarms("s2");
+});
+
+test("read aloud speaks a saved reply piece by piece with the chosen voice and speed, skipping code, and stops when cancelled", async () => {
+  const { readAloud } = await import("../lib/voice/read-aloud");
+  const asked: { text: string; voice: string; speed: number }[] = [];
+  setVoiceEngine({
+    transcribe: async () => ({ text: "", language: "en", audioMs: 0, elapsedMs: 0 }),
+    speak: async (text, voice, speed, signal) => {
+      asked.push({ text, voice, speed });
+      await new Promise(resolve => setTimeout(resolve, 5));
+      signal?.throwIfAborted();
+      return { pcm: Buffer.from(text).toString("base64"), sampleRate: 24000, audioMs: 100, elapsedMs: 5 };
+    },
+  });
+  try {
+    const reply = "Here is the plan, in short. **First** install it.\n```sh\nnpm install\n```\nThen run it with node.";
+    const events = (await readAloud(reply, "male-1", 1.2, new AbortController().signal).text()).trim().split("\n").map(line => JSON.parse(line));
+    assert.deepEqual(events.map(event => event.type), ["speech", "speech", "speech", "done"]);
+    assert.deepEqual(events.slice(0, 3).map(event => event.text), ["Here is the plan, in short.", "First install it.", "Then run it with node."]);
+    assert.ok(asked.every(item => item.voice === "male-1" && item.speed === 1.2));
+    assert.deepEqual((await readAloud("```js\nx()\n```", "male-1", 1, new AbortController().signal).text()).trim(), JSON.stringify({ type: "empty" }));
+    // Stop: no further pieces are made.
+    asked.length = 0;
+    const stop = new AbortController();
+    const response = readAloud("One two three. Four five six. Seven eight nine. Ten eleven twelve.", "female-1", 1, stop.signal);
+    const reader = response.body!.getReader();
+    await reader.read();
+    stop.abort();
+    await reader.cancel().catch(() => undefined);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.ok(asked.length <= 2, asked.map(item => item.text).join(" | "));
+  } finally { setVoiceEngine(null); }
+});

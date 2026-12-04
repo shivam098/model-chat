@@ -177,3 +177,9 @@ export type VoiceStreamEvent = StreamEvent
   | { type: "speech-done" }
   | { type: "notice"; text: string }
   | { type: "timing"; timing: VoiceTiming };
+/** POST /api/chats/:chatId/messages/:messageId/speak: Read aloud with the local voices, one piece of speech at a time. */
+export type ReadAloudEvent =
+  | { type: "speech"; index: number; text: string; pcm: string; sampleRate: number }
+  | { type: "empty" }
+  | { type: "done" }
+  | { type: "error"; error: string };

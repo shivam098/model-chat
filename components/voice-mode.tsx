@@ -5,7 +5,7 @@ import { Camera, CameraOff, Captions, CaptionsOff, LoaderCircle, Mic, MicOff, Ph
 import type { Model, VoiceStatus, VoiceStreamEvent } from "@/lib/contracts";
 import {
   CHUNK_SAMPLES, FRAME_QUALITY, LineSplitter, MAX_CHUNK_SAMPLES, PAUSE_PRESETS, PRE_ROLL_MS, PcmQueue, RecentAudio, Resampler, VOICE_PREFERENCES_KEY,
-  VOICE_SAMPLE_RATE, VOICE_SPEED, VoiceActivityDetector, answerDelaySeconds, backoffMs, captionTail, chooseVoice, fitWithin, floatToPcm16,
+  VOICE_SAMPLE_RATE, VOICE_SPEED, VoiceActivityDetector, localStamp, answerDelaySeconds, backoffMs, captionTail, chooseVoice, fitWithin, floatToPcm16,
   isPhoneLike, levelDb, orbLevel, pcm16Base64ToFloat32, pcm16ToBytes, readPreferences, type PausePreset, type VadEvent, type VoicePreferences,
   type VoiceTurnMetrics,
 } from "@/lib/voice-client";
@@ -184,7 +184,7 @@ function problemText(error: unknown) {
   return `Voice mode stopped: ${errorText(error)}`;
 }
 const LANGUAGES: Record<string, string> = { en: "English", hi: "Hindi" };
-function voiceLabel(voice: VoiceStatus["voices"][number]) {
+export function voiceLabel(voice: VoiceStatus["voices"][number]) {
   const languages = voice.languages.map(code => LANGUAGES[code] || code.toUpperCase()).join(" + ");
   return [voice.name, languages, voice.gender].filter(Boolean).join(" · ");
 }
@@ -638,13 +638,14 @@ class VoiceEngine {
     if (!utterance.held) this.pump(utterance, true);
     utterance.queue.clear();
     Object.assign(utterance.metrics, { speechEnd, turnEnd: at, endReason: reason });
-    const frame = this.frame();
+    const picture = this.frame();
+    const frame = picture ? { data: picture, taken: localStamp() } : null;
     utterance.metrics.frame = Boolean(frame);
     void this.runReply(utterance, frame);
   }
 
   // The reply
-  private async runReply(utterance: Utterance, frame: string | null) {
+  private async runReply(utterance: Utterance, frame: { data: string; taken: string } | null) {
     const reply: Reply = { turn: utterance, chatId: null, session: null, controller: new AbortController(), sent: false, done: false, empty: false, interrupted: false, lastIndex: -1 };
     const turn = utterance.metrics;
     this.reply = reply;
@@ -666,7 +667,7 @@ class VoiceEngine {
         method: "POST", signal: reply.controller.signal,
         body: JSON.stringify({
           session, turn: utterance.turn, seq: utterance.seq, model: params.model, thinking: params.thinking, web: params.web,
-          voice: chooseVoice(this.prefs.voice, props.status.voices, props.status.defaultVoice) ?? "", speed: this.prefs.speed, ...(frame ? { frame } : {}),
+          voice: chooseVoice(this.prefs.voice, props.status.voices, props.status.defaultVoice) ?? "", speed: this.prefs.speed, ...(frame ? { frame: frame.data, frameTaken: frame.taken } : {}),
         }),
       });
       if (!response.body) throw new Problem("This browser couldn't open the reply stream.", false);
@@ -927,11 +928,11 @@ class VoiceEngine {
 }
 
 const PAUSE_LABELS: Record<PausePreset, string> = { short: "Short", normal: "Normal", long: "Long" };
-function readSavedPreferences() {
+export function readSavedPreferences() {
   try { return readPreferences(window.localStorage.getItem(VOICE_PREFERENCES_KEY)); } catch { return readPreferences(null); }
 }
 /** Saves only the choices you make, so settings you never touched keep following the defaults (which may change). */
-function savePreferences(change: Partial<VoicePreferences>) {
+export function savePreferences(change: Partial<VoicePreferences>) {
   try {
     let saved: unknown = null;
     try { saved = JSON.parse(window.localStorage.getItem(VOICE_PREFERENCES_KEY) || "null"); } catch { /* Unreadable: replaced below. */ }

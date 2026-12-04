@@ -863,4 +863,4 @@ button.voice-pill:hover{background:var(--raised)}
   .voice-orb-core,.voice-orb-ring{transform:none!important;transition:none!important}
   .voice-orb-core{opacity:calc(.6 + var(--level) * .4)}
   .voice-orb::after{display:none}
-}
+}.read-aloud-voice{display:grid;gap:12px;margin:4px 0 12px;max-width:420px}

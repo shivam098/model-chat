@@ -1,9 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { AppError } from "../errors";
-import type { Tool } from "@github/copilot-sdk";
-import type { PreparedSession, ReplyInput } from "../copilot";
-import type { ImageAccess } from "../image-tool";
-import type { ThinkingLevel } from "../thinking";
+import { PREPARED_MS, type PreparedReply } from "../prewarm";
 import { cleanTranscript } from "./speech-text";
 import type { Speculation } from "./speculation";
 import { transcribe, voiceAvailability, warmVoice, type Transcript } from "./worker";
@@ -16,8 +13,7 @@ import { transcribe, voiceAvailability, warmVoice, type Transcript } from "./wor
 const MAX_TURN_BYTES = 120 * 16_000 * 2;
 const MAX_CHUNK_BYTES = 64 * 1024;
 const SESSION_IDLE_MS = 10 * 60_000;
-/** Below the runtime's 300 s session idle timeout. */
-const PREPARED_MS = 4 * 60_000;
+
 const SESSIONS_PER_USER = 3;
 const TURNS_KEPT = 3;
 /** A speculative reply whose turn never finishes (the user went offline) is cancelled after this long. */
@@ -31,14 +27,8 @@ const BIAS_TO_PREVIOUS_LANGUAGE = false;
 interface Turn { chunks: Map<number, Buffer>; bytes: number; waiters: (() => void)[]; early?: { seq: number; promise: Promise<Transcript> }; stop: AbortController; at: number }
 /** Audio of a turn that never finished (the user went offline or the page was hidden) is dropped after this long. */
 const TURN_MS = 3 * 60_000;
-/** Everything that fixes a voice turn's Copilot session, worked out before the turn so a session can be started while the user speaks. */
-export interface VoicePlan {
-  key: string; web: boolean; imageGeneration?: ImageAccess; tools: Tool[]; toolInstruction?: string; reasoningEffort?: ThinkingLevel;
-  /** Points the plan's tools at the reply that runs them (they exist before it does). */
-  bind(input: ReplyInput): void;
-}
-export interface PreparedTurn { plan: VoicePlan; session: PreparedSession }
-interface Prepared { key: string; promise: Promise<PreparedTurn | null>; at: number }
+interface Prepared { key: string; promise: Promise<PreparedReply | null>; at: number }
+
 interface Speculating {
   turn: string; seq: number; key: string; controller: AbortController; timer: ReturnType<typeof setTimeout>;
   made: Promise<{ speculation: Speculation; content: string } | null>;
@@ -49,7 +39,7 @@ export class VoiceSession {
   lastUsed = Date.now();
   private turns = new Map<string, Turn>();
   private prepared?: Prepared;
-  private restart?: { key: string; start: () => Promise<PreparedTurn> };
+  private restart?: { key: string; start: () => Promise<PreparedReply> };
   private speculating?: Speculating;
   private attempts = new Map<string, number>();
   /** The language of the last finished turn: short, unclear speech is heard in it. */
@@ -184,7 +174,7 @@ export class VoiceSession {
   }
 
   /** Starts a Copilot session for the coming turn (kept for later utterances while its configuration still applies). */
-  prepare(key: string, start: () => Promise<PreparedTurn>) {
+  prepare(key: string, start: () => Promise<PreparedReply>) {
     this.lastUsed = Date.now();
     this.restart = { key, start };
     const current = this.prepared;

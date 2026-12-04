@@ -173,7 +173,18 @@ const read = (store: Store, relative: string) => readFileSync(store.media.absolu
 const sha = (text: string | Buffer) => createHash("sha256").update(text).digest("hex");
 const stored = (db: Database.Database, id: string) => db.prepare("SELECT storagePath,contentHash,length(bytes) inline,(SELECT count(*) FROM app_file_chunk c WHERE c.fileId=f.id) chunks,(SELECT count(*) FROM app_upload_part p WHERE p.fileId=f.id) parts FROM app_file f WHERE id=?")
   .get(id) as { storagePath: string; contentHash: string; inline: number; chunks: number; parts: number };
-test("each original is kept once in the media folder by account and chat, and the folder follows the chat's title", () => {
+/**
+ * Windows can briefly refuse to rename a folder while a file just written in it is still open (to a virus scan, for example). The app
+ * then keeps the old name and tries again on the chat's next change; this does what that change would, for up to 2 s, then checks.
+ */
+async function folderFollows(store: Store, chatId: string, actual: () => string, expected: string) {
+  for (let attempt = 0; attempt < 20 && actual() !== expected; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 100));
+    store.media.syncChat(chatId);
+  }
+  assert.equal(actual(), expected);
+}
+test("each original is kept once in the media folder by account and chat, and the folder follows the chat's title", async () => {
   const { db, store, uploads, own, chat } = fixture();
   try {
     const day = mediaDay(chat.createdAt);
@@ -181,17 +192,16 @@ test("each original is kept once in the media folder by account and chat, and th
     uploads.append(id, 0, Buffer.from("abc")); uploads.append(id, 1, Buffer.from("def"));
     assert.equal(store.attachments("alice", chat.id)[0].missing, undefined, "An upload in progress isn't missing");
     uploads.enqueue(id);
-    let row = stored(db, id);
+    const row = stored(db, id);
     assert.deepEqual({ ...row, storagePath: undefined }, { storagePath: undefined, contentHash: sha("abcdef"), inline: 0, chunks: 0, parts: 0 }, "Only the media folder holds the bytes");
     assert.equal(row.storagePath, `alice@example.test/${day} New chat/notes draft.txt`);
     assert.equal(read(store, row.storagePath), "abcdef");
     // The first message names the chat; its folder is renamed and the file follows.
     store.beginTurn("alice", chat.id, "Budget review", "m", []);
-    row = stored(db, id);
-    assert.equal(row.storagePath, `alice@example.test/${day} Budget review/notes draft.txt`);
+    await folderFollows(store, chat.id, () => stored(db, id).storagePath, `alice@example.test/${day} Budget review/notes draft.txt`);
     assert.equal(existsSync(store.media.absolute(`alice@example.test/${day} New chat`)), false);
     store.renameChat("alice", chat.id, "Q3 / plan");
-    assert.equal(stored(db, id).storagePath, `alice@example.test/${day} Q3 plan/notes draft.txt`);
+    await folderFollows(store, chat.id, () => stored(db, id).storagePath, `alice@example.test/${day} Q3 plan/notes draft.txt`);
     assert.equal(Buffer.concat([...uploads.rawChunks(id)]).toString(), "abcdef");
     // Another chat with the same title and date gets its own folder; another account's files go under that account.
     const twin = store.createChat("alice");

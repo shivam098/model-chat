@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { AppWindow, ArrowDown, ArrowRight, ArrowUp, AudioLines, BookOpen, Brain, ChevronDown, ChevronLeft, ChevronRight, Code2, Eye, FileText, FileX, FolderOpen, Globe, Image as ImageIcon, Layers, Leaf, LoaderCircle, LogOut, Menu, MessageSquare, Mic, Moon, PanelLeft, PanelRight, Pencil, Plus, RefreshCw, Settings2, ShieldCheck, Smartphone, Square, SquarePen, Sun, Telescope, Trash2, Volume2, X } from "lucide-react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { FILE_ACCEPT, LIMITS, type Attachment, type Chat, type ChatDetail, type Message, type Model, type StreamEvent, type VoiceStatus, type WebSource } from "@/lib/contracts";
+import { FILE_ACCEPT, LIMITS, type Attachment, type Chat, type ChatDetail, type Message, type Model, type ReadAloudEvent, type StreamEvent, type VoiceStatus, type WebSource } from "@/lib/contracts";
 import { dictationConstructor, voiceError, type Dictation, type VoiceWindow } from "@/lib/voice";
 import { DEMOS, type DemoId } from "@/lib/demos";
 import type { AccountView, AppUser } from "@/lib/access";
@@ -16,7 +16,8 @@ import { ModelPicker } from "./model-picker";
 import { ImagePlaceholder, ImageTile, isImageFile } from "./image-view";
 import { ACTIVE_RESEARCH, ResearchCard } from "./research-card";
 import { ThreadNav } from "./thread-nav";
-import { VoiceMode, unlockVoiceAudio } from "./voice-mode";
+import { VoiceMode, readSavedPreferences, savePreferences, unlockVoiceAudio, voiceLabel } from "./voice-mode";
+import { LineSplitter, VOICE_SPEED, chooseVoice, pcm16Base64ToFloat32 } from "@/lib/voice-client";
 import { isThinkingLevel, nearestLevel, THINKING_LABELS, type ThinkingLevel } from "@/lib/thinking";
 import { THEME_STORAGE_KEY, type Theme } from "@/lib/theme";
 import { softwareRendering } from "@/lib/render-tier";
@@ -38,6 +39,21 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 function message(error: unknown) { return error instanceof Error ? error.message : "Something went wrong. Please try again."; }
+/** Read aloud's voice and speed on the host: the same choice as voice chat's settings, saved in this browser. */
+function ReadAloudVoice({ status }: { status: VoiceStatus }) {
+  const [prefs, setPrefs] = useState(() => readSavedPreferences());
+  const update = (change: { voice?: string; speed?: number }) => { savePreferences(change); setPrefs(readSavedPreferences()); };
+  return <div className="read-aloud-voice">
+    <label className="voice-field"><span>Voice for Read aloud and voice chat</span>
+      <select value={chooseVoice(prefs.voice, status.voices, status.defaultVoice) ?? ""} onChange={event => update({ voice: event.target.value })}>
+        {status.voices.map(item => <option key={item.id} value={item.id}>{voiceLabel(item)}</option>)}
+      </select></label>
+    <label className="voice-field"><span>Speed <output>{prefs.speed.toFixed(2)}×</output></span>
+      <input type="range" min={VOICE_SPEED.min} max={VOICE_SPEED.max} step={VOICE_SPEED.step} value={prefs.speed} onChange={event => update({ speed: Number(event.target.value) })} /></label>
+  </div>;
+}
+/** The host keeps a session started while typing for 4 minutes; typing after 3 starts it again. */
+const PREWARM_REPEAT_MS = 3 * 60_000;
 function IconButton({ label, children, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement> & { label: string }) {
   return <button type="button" className="icon-button" aria-label={label} title={label} {...props}>{children}</button>;
 }
@@ -213,6 +229,10 @@ export function ChatApp() {
   const draftWrite = useRef<Promise<void> | null>(null);
   const chatCreation = useRef<{ owner?: string; epoch: number; promise: Promise<Chat> } | null>(null);
   const draftSaved = useRef<{ userId: string; chatId?: string; draft: string; model: string; thinking?: string | null } | null>(null);
+  /** The chat, model and thinking level the host last started a session for while typing (see prewarmReply). */
+  const prewarmed = useRef<{ key: string; at: number } | null>(null);
+  /** Read aloud with the host's voices: its request, sound output and the sentences scheduled to play. */
+  const localSpeech = useRef<{ controller: AbortController; context: AudioContext; sources: Set<AudioBufferSourceNode> } | null>(null);
   userRef.current = user;
   detailRef.current = detail;
   draftRef.current = draft;
@@ -280,7 +300,7 @@ export function ChatApp() {
     setDictationAvailable(Boolean(dictationConstructor(window as VoiceWindow)));
     setSpeechAvailable("speechSynthesis" in window);
     setRail(window.localStorage.getItem("modelchat:sidebar") === "rail");
-    return () => { alive = false; recognition.current?.abort(); generation.current?.abort(); uploadController.current?.abort(); speechEpoch.current++; window.speechSynthesis?.cancel(); };
+    return () => { alive = false; recognition.current?.abort(); generation.current?.abort(); uploadController.current?.abort(); speechEpoch.current++; window.speechSynthesis?.cancel(); finishLocalSpeech(); };
   }, []);
 
   useEffect(() => {
@@ -415,6 +435,7 @@ export function ChatApp() {
   function stopSpeaking() {
     speechEpoch.current++;
     window.speechSynthesis?.cancel();
+    finishLocalSpeech();
     setSpeaking(null);
   }
   function stopDictation() {
@@ -615,6 +636,7 @@ export function ChatApp() {
   async function send(event?: FormEvent, textOnly = false, edit?: { id: string; content: string; keep: string[]; research: boolean }) {
     event?.preventDefault();
     if (locked || researchActive || !modelAvailable || !(edit ? edit.content.trim() : draft.trim())) return;
+    prewarmed.current = null;
     if (codeBlocked) { setNotice(codeStatus?.reason || "Coding mode isn't available here."); return; }
     if (!edit && !textOnly && (pending.length !== readyPending.length || transfers.some(transfer => transfer.error))) {
       setNotice("Some attached files are still processing or could not be uploaded. Nothing was sent. Wait or retry/remove those files, or explicitly choose Send text only.");
@@ -1060,11 +1082,33 @@ export function ChatApp() {
     recognition.current = instance;
     try { instance.start(); setListening(true); } catch (error) { setNotice(message(error)); }
   }
+  /**
+   * Starting to type asks the host to start this chat's Copilot session now (nothing is sent, so it costs nothing); the message then
+   * uses it if the chat, model and thinking level still match, and its first words come sooner. Repeated at most every few minutes.
+   */
+  function prewarmReply(text: string) {
+    const chat = detailRef.current?.chat;
+    const owner = userRef.current?.id;
+    const model = selectedModel;
+    if (!text.trim() || !chat || !owner || !model || chat.mode === "code" || browserOn || researchMode || replyRunning) return;
+    const level = thinkingLevel;
+    const key = JSON.stringify([owner, chat.id, model, level ?? null]);
+    if (prewarmed.current?.key === key && Date.now() - prewarmed.current.at < PREWARM_REPEAT_MS) return;
+    prewarmed.current = { key, at: Date.now() };
+    void requestJson(`/api/chats/${chat.id}/prewarm`, { method: "POST", headers: { "x-model-chat-subject": owner },
+      body: JSON.stringify({ model, ...(level ? { thinking: level } : {}) }) }).catch(() => { prewarmed.current = null; });
+  }
   function readAloud(id: string, text: string) {
-    if (!speechAvailable) { setNotice("Read-aloud is not supported by this browser."); return; }
     const wasSpeaking = speaking === id;
     stopSpeaking();
     if (wasSpeaking) return;
+    // With the host's speech engine (not while acting): voice mode's own voice and speed, made on the host.
+    const chatId = detailRef.current?.chat.id;
+    if (voiceInfo?.available && chatId && userRef.current) {
+      const context = unlockVoiceAudio();
+      if (context) { void readAloudLocally(id, chatId, voiceInfo, context); return; }
+    }
+    if (!speechAvailable) { setNotice("Read-aloud is not supported by this browser."); return; }
     const epoch = speechEpoch.current;
     recognition.current?.stop();
     const chunks = text.match(/[\s\S]{1,220}(?:\s|$)|[\s\S]{1,220}/g) || [text];
@@ -1082,6 +1126,71 @@ export function ChatApp() {
       window.speechSynthesis.speak(utterance);
     };
     setSpeaking(id); speak(0);
+  }
+  /** Plays a reply spoken on the host, sentence by sentence as each arrives; the tap that started it unlocked the sound (iPhones). */
+  async function readAloudLocally(id: string, chatId: string, status: VoiceStatus, context: AudioContext) {
+    const epoch = speechEpoch.current;
+    const current = () => speechEpoch.current === epoch;
+    const controller = new AbortController();
+    const sources = new Set<AudioBufferSourceNode>();
+    localSpeech.current = { controller, context, sources };
+    recognition.current?.stop();
+    setSpeaking(id);
+    const prefs = readSavedPreferences();
+    let playEnd = 0;
+    const play = (pcm: string, sampleRate: number) => {
+      const samples = pcm16Base64ToFloat32(pcm);
+      if (!samples.length || !current()) return;
+      if (context.state !== "running") void context.resume().catch(() => undefined);
+      const buffer = context.createBuffer(1, samples.length, sampleRate);
+      buffer.getChannelData(0).set(samples);
+      const source = context.createBufferSource();
+      source.buffer = buffer;
+      source.connect(context.destination);
+      const at = Math.max(context.currentTime + 0.05, playEnd);
+      source.start(at);
+      playEnd = at + buffer.duration;
+      sources.add(source);
+      source.onended = () => { sources.delete(source); source.disconnect(); };
+    };
+    try {
+      const response = await fetch(`/api/chats/${chatId}/messages/${id}/speak`, {
+        method: "POST", signal: controller.signal, headers: { "Content-Type": "application/json", "x-model-chat-subject": userRef.current!.id },
+        body: JSON.stringify({ voice: chooseVoice(prefs.voice, status.voices, status.defaultVoice) ?? "", speed: prefs.speed }),
+      });
+      if (!response.ok || !response.body) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.error?.message || data.error || "This reply couldn't be read aloud.");
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      const lines = new LineSplitter();
+      const handle = (line: string) => {
+        const event = JSON.parse(line) as ReadAloudEvent;
+        if (event.type === "speech") play(event.pcm, event.sampleRate);
+        else if (event.type === "empty") setNotice("This reply has nothing to read aloud (only code or tables).");
+        else if (event.type === "error") throw new Error(event.error);
+      };
+      for (;;) {
+        const chunk = await reader.read();
+        for (const line of lines.push(decoder.decode(chunk.value, { stream: !chunk.done }))) handle(line);
+        if (chunk.done) break;
+      }
+      for (const line of lines.flush()) handle(line);
+      while (current() && context.currentTime < playEnd) await new Promise(resolve => setTimeout(resolve, 100));
+    } catch (error) {
+      if (current() && !(error instanceof DOMException && error.name === "AbortError")) setNotice(`Read-aloud stopped: ${message(error)}`);
+    } finally {
+      if (current()) { setSpeaking(null); finishLocalSpeech(); }
+    }
+  }
+  function finishLocalSpeech() {
+    const playing = localSpeech.current;
+    localSpeech.current = null;
+    if (!playing) return;
+    playing.controller.abort();
+    for (const source of playing.sources) { source.onended = null; try { source.stop(); } catch { /* Already finished. */ } }
+    void playing.context.close().catch(() => undefined);
   }
   // Voice chat's sound must start inside this tap (iPhones), so its AudioContext is created here and handed to the voice view.
   function openVoice() {
@@ -1135,7 +1244,7 @@ export function ChatApp() {
         {sample.id === "budget" ? <FileText size={16} /> : sample.id === "writing" ? <Pencil size={16} /> : <MessageSquare size={16} />}
         <strong>{sample.title}</strong><span>{sample.description}</span><small>Load example draft <ArrowRight size={16} /></small>
       </button>)}</div>
-      <div className="settings-section"><h3><Mic size={16} /> Voice and files</h3><p>Dictate uses your browser&apos;s speech service, which may process audio online. Read aloud uses browser voices. Uploaded recordings are different: their speech is transcribed locally with Whisper, and video adds up to four sampled frames. Review extracted text with the eye icon before sending.</p><p>Uploads are saved in parts and processed in the background. There is no preset total upload-size, media-duration, or processing-time cutoff. Keep chatting or switch conversations while processing; cancel or retry from the file card. Available disk space, safe-format/decoder budgets, and model context still apply. Large files use labeled excerpts in model requests; full extracted text is available in pages. Videos and images need a vision model. Sampled frames are not continuous video understanding. No files are executed.</p></div>
+      <div className="settings-section"><h3><Mic size={16} /> Voice and files</h3><p>Dictate uses your browser&apos;s speech service, which may process audio online. Read aloud uses the host computer&apos;s voices when voice chat is set up there, otherwise your browser&apos;s. Uploaded recordings are different: their speech is transcribed locally with Whisper, and video adds up to four sampled frames. Review extracted text with the eye icon before sending.</p><p>Uploads are saved in parts and processed in the background. There is no preset total upload-size, media-duration, or processing-time cutoff. Keep chatting or switch conversations while processing; cancel or retry from the file card. Available disk space, safe-format/decoder budgets, and model context still apply. Large files use labeled excerpts in model requests; full extracted text is available in pages. Videos and images need a vision model. Sampled frames are not continuous video understanding. No files are executed.</p></div>
     </Dialog>}
   </>;
   if (booting) return <main className="boot"><Brand /><LoaderCircle className="spin" aria-label="Loading account" /></main>;
@@ -1277,7 +1386,7 @@ export function ChatApp() {
                   {files.some(f => f.preview !== "image" && !isImageFile(f)) && <div className="sent-files">{files.filter(f => f.preview !== "image" && !isImageFile(f)).map(sentFile)}</div>}
                   {item.error && <div className={`message-status ${item.status}`} role="status">{item.error}</div>}
                   {item.content && !streaming && <div className="reply-actions">
-                    <IconButton label={speaking === item.id ? "Stop reading" : "Read aloud"} disabled={!speechAvailable} aria-pressed={speaking === item.id} onClick={() => readAloud(item.id, item.content)}><Volume2 size={16} /></IconButton>
+                    <IconButton label={speaking === item.id ? "Stop reading" : "Read aloud"} disabled={!speechAvailable && !voiceInfo?.available} aria-pressed={speaking === item.id} onClick={() => readAloud(item.id, item.content)}><Volume2 size={16} /></IconButton>
                   </div>}
                 </div>
               </article>;
@@ -1321,7 +1430,7 @@ export function ChatApp() {
           {extraImageRequests > 0 && <p className="file-guidance" role="status">These images/frames need up to {extraImageRequests} additional Copilot {extraImageRequests === 1 ? "request" : "requests"} with this model, using extra quota. Each is analyzed separately at its supplied detail; one reply combines the results. Analyses are saved for later turns.</p>}
           <label className="sr-only" htmlFor="message">Message</label>
           <textarea id="message" ref={composer} rows={1} placeholder={listening ? "Listening" : codeChat ? "Describe a change, a fix or an app to build" : researchMode ? "What should I research?" : "Ask Model Chat"} value={draft}
-            onChange={event => { draftRef.current = event.target.value; setDraft(event.target.value); setDraftState("saving"); }} maxLength={LIMITS.inputCharacters} disabled={composeLocked}
+            onChange={event => { draftRef.current = event.target.value; setDraft(event.target.value); setDraftState("saving"); prewarmReply(event.target.value); }} maxLength={LIMITS.inputCharacters} disabled={composeLocked}
             onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send(); } }}
             onPaste={event => { if (event.clipboardData.files.length) { event.preventDefault(); void upload(event.clipboardData.files); } }} />
           {interim && <div className="interim" aria-live="polite">{interim}</div>}
@@ -1436,7 +1545,7 @@ export function ChatApp() {
       {actor?.appRole === "superuser" && !acting && codeStatus && <div className="settings-section"><h3><ShieldCheck size={16} /> Two-step verification</h3><TwoFactorSettings status={codeStatus} api={api} onChanged={() => void api<CodingStatus>("/api/code/status").then(setCodeStatus).catch(report)} /></div>}
       <div className="settings-section"><h3><Mic size={16} /> Local audio/video processing</h3><p>{mediaInfo?.message || "Checking local media configuration..."} {mediaInfo?.ready && <>Whisper model: {mediaInfo.model}, running on this computer&apos;s CPU.</>}</p><p>MP3, WAV, M4A, AAC, FLAC, OGG, OPUS, MP4, MOV, WEBM, MKV and AVI are accepted when their streams are decodable. Speech becomes a machine transcript; video also supplies up to four still frames. Copilot receives those extracted inputs when you press Send, not native audio/video. Transcription can be imperfect, and unsampled visual events may be missed.</p><p>One recording and one document can process at a time; others wait in a durable queue. No media-duration or overall-processing deadline is imposed. Long recordings are decoded/transcribed in bounded-memory windows, and processing may take a long time. Closing the browser does not discard accepted uploads. Interrupted jobs resume from the beginning after a server restart. Administrator-created delegated jobs stop if that administrator loses access or signs out. Transcription uses installed local packages/cached weights, without a speech API key. Public-link uploads pass through Cloudflare.</p></div>
       <div className="settings-section"><h3><ShieldCheck size={16} /> Administrator access</h3><p>The app superuser can view users&apos; chat sessions and files and act as a user to send messages or modify chats. An audit log records the real actor, effective user, action, object IDs, time and outcome—not prompt/file contents or credentials. {acting && <>You are still signed in as {actor?.email}; signing out ends that real login session.</>}</p></div>
-      <div className="settings-section"><h3><Mic size={16} /> Voice and passwords</h3><p>Dictation uses browser speech recognition, not a realtime audio model. Your browser may send microphone audio to its speech provider. Read-aloud uses your browser&apos;s voices, which may also use an online service. Text works without either feature.</p>{voiceInfo?.available && <p><strong>Voice chat</strong> (the sound-wave button beside Send) is different: your speech becomes text on the host computer and only that text goes to the chat&apos;s Copilot model, which answers out loud with voices that also run on the host. Talk to interrupt. No recording is kept; spoken turns are saved in the chat like typed ones, marked with a microphone. With the camera or screen sharing on, a picture taken when you finish speaking goes with your words (models that can see images only).</p>}<p>No email verification, password reset, or recovery service is configured. Use a unique password and keep a local backup. A temporary shared preview is not production hosting.</p></div>
+      <div className="settings-section"><h3><Mic size={16} /> Voice and passwords</h3><p>Dictation uses browser speech recognition, not a realtime audio model. Your browser may send microphone audio to its speech provider. {voiceInfo?.available ? <>Read aloud uses the host computer&apos;s own voices (below), not an online service.</> : <>Read-aloud uses your browser&apos;s voices, which may also use an online service.</>} Text works without either feature.</p>{voiceInfo?.available && <ReadAloudVoice status={voiceInfo} />}{voiceInfo?.available && <p><strong>Voice chat</strong> (the sound-wave button beside Send) is different: your speech becomes text on the host computer and only that text goes to the chat&apos;s Copilot model, which answers out loud with voices that also run on the host. Talk to interrupt. No recording is kept; spoken turns are saved in the chat like typed ones, marked with a microphone. With the camera or screen sharing on, a picture taken when you finish speaking goes with your words (models that can see images only).</p>}<p>No email verification, password reset, or recovery service is configured. Use a unique password and keep a local backup. A temporary shared preview is not production hosting.</p></div>
       <button className="secondary-button logout" onClick={() => void logout()} disabled={uploading || demoLoading}><LogOut size={16} /> Sign out{busy ? " and stop reply" : ""}</button>
     </Dialog>}
     {rename && <Dialog title="Rename conversation" onClose={() => setRename(null)}><form onSubmit={saveTitle}><label className="field-label" htmlFor="chat-title">Conversation name</label><input autoFocus id="chat-title" maxLength={80} required value={editingTitle} onChange={event => setEditingTitle(event.target.value)} /><div className="dialog-actions"><button type="button" className="secondary-button" onClick={() => setRename(null)}>Cancel</button><button className="primary-button" disabled={!editingTitle.trim()}>Save name</button></div></form></Dialog>}

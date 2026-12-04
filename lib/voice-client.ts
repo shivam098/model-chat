@@ -489,3 +489,9 @@ export interface VoiceTurnMetrics {
 export function answerDelaySeconds(turn: Pick<VoiceTurnMetrics, "speechEnd" | "firstAudioStart">) {
   return turn.speechEnd !== undefined && turn.firstAudioStart !== undefined ? Math.max(0, (turn.firstAudioStart - turn.speechEnd) / 1000) : null;
 }
+
+/** When a camera or screen picture was taken, in this device's own time, for its file name: "2026-12-04 15-23-07". */
+export function localStamp(date = new Date()) {
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}-${pad(date.getMinutes())}-${pad(date.getSeconds())}`;
+}
