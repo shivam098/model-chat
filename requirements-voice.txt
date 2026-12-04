@@ -1,0 +1,10 @@
+faster-whisper==1.2.1
+ctranslate2==4.8.1
+av==18.0.0
+numpy==2.5.2
+tokenizers==0.23.1
+huggingface_hub==1.27.0
+onnxruntime==1.29.0
+kokoro-onnx==0.6.1
+phonemizer==3.6.0
+espeakng-loader==0.2.4

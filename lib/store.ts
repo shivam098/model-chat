@@ -155,6 +155,8 @@ export class Store {
     }
     // Shown on a reply whose request carried a summary of older turns instead of all of them.
     if (!messageColumns.some(column => column.name === "contextNote")) db.exec("ALTER TABLE app_message ADD COLUMN contextNote TEXT");
+    // A turn spoken in voice mode (its user message is the transcript; no audio is stored).
+    if (!messageColumns.some(column => column.name === "voice")) db.exec("ALTER TABLE app_message ADD COLUMN voice INTEGER NOT NULL DEFAULT 0");
     // Attachments carried from an edited message to its new version (the file itself stays bound to the message that first sent it).
     db.exec(`CREATE TABLE IF NOT EXISTS app_file_link (
         fileId TEXT NOT NULL REFERENCES app_file(id) ON DELETE CASCADE,
@@ -323,6 +325,7 @@ export class Store {
       const item: Message = { ...row, ...(research.has(row.id) ? { research: research.get(row.id) } : {}) };
       if (item.thinking == null) delete item.thinking;
       if (item.contextNote == null) delete item.contextNote;
+      if (item.voice) item.voice = true; else delete item.voice;
       const siblings = row.role === "user" ? versions.get(row.parentId ?? "") : undefined;
       if (siblings && siblings.length > 1) item.siblings = siblings;
       if (!sources) return item;
@@ -562,8 +565,8 @@ export class Store {
    * Starts a turn on the branch shown. With `edit`, the new message is another version of `edit.editOf` (same place in the conversation);
    * the old version and everything after it stay saved on their own branch. Kept attachments of the old version come along.
    */
-  beginTurn(userId: string, chatId: string, content: string, model: string, fileIds: string[], thinking?: string | null, edit?: { editOf: string; keepFileIds?: string[] }) {
-    const turn = this.startTurn(userId, chatId, content, model, fileIds, thinking, edit);
+  beginTurn(userId: string, chatId: string, content: string, model: string, fileIds: string[], thinking?: string | null, edit?: { editOf: string; keepFileIds?: string[] }, voice = false) {
+    const turn = this.startTurn(userId, chatId, content, model, fileIds, thinking, edit, voice);
     // The first message names the chat, so its media folder (named "New chat" if files came first) follows.
     this.syncFolderAfterCommit(chatId);
     return turn;
@@ -573,7 +576,7 @@ export class Store {
     if (this.db.inTransaction) setImmediate(() => this.media.syncChat(chatId));
     else this.media.syncChat(chatId);
   }
-  private startTurn(userId: string, chatId: string, content: string, model: string, fileIds: string[], thinking?: string | null, edit?: { editOf: string; keepFileIds?: string[] }) {
+  private startTurn(userId: string, chatId: string, content: string, model: string, fileIds: string[], thinking?: string | null, edit?: { editOf: string; keepFileIds?: string[] }, voice = false) {
     return this.db.transaction(() => {
       this.assertIdle(userId, chatId);
       this.contextFiles(userId, chatId, fileIds);
@@ -586,11 +589,11 @@ export class Store {
         parentId = base.parentId;
       } else parentId = this.pathIds(userId, chatId).at(-1) ?? null;
       const now = Date.now();
-      const user: Message = { id: randomUUID(), chatId, role: "user", content, model, status: "complete", error: null, createdAt: now, reasoning: "", parentId };
+      const user: Message = { id: randomUUID(), chatId, role: "user", content, model, status: "complete", error: null, createdAt: now, reasoning: "", parentId, ...(voice ? { voice } : {}) };
       const assistant: Message = { ...user, id: randomUUID(), role: "assistant", content: "", status: "streaming", createdAt: now + 1, parentId: user.id, ...(thinking ? { thinking } : {}) };
-      const insert = this.db.prepare("INSERT INTO app_message(id,chatId,role,content,model,status,error,createdAt,reasoning,thinking,parentId) VALUES (@id,@chatId,@role,@content,@model,@status,@error,@createdAt,@reasoning,@thinking,@parentId)");
-      insert.run({ ...user, thinking: null });
-      insert.run({ ...assistant, thinking: thinking ?? null });
+      const insert = this.db.prepare("INSERT INTO app_message(id,chatId,role,content,model,status,error,createdAt,reasoning,thinking,parentId,voice) VALUES (@id,@chatId,@role,@content,@model,@status,@error,@createdAt,@reasoning,@thinking,@parentId,@voice)");
+      insert.run({ ...user, thinking: null, voice: voice ? 1 : 0 });
+      insert.run({ ...assistant, thinking: thinking ?? null, voice: voice ? 1 : 0 });
       for (const id of fileIds) this.db.prepare("UPDATE app_file SET messageId=? WHERE chatId=? AND id=?").run(user.id, chatId, id);
       for (const id of keep) this.db.prepare("INSERT OR IGNORE INTO app_file_link(fileId,messageId) VALUES (?,?)").run(id, user.id);
       // Keep a draft typed after this message was sent; clear it only when it is the text being sent.

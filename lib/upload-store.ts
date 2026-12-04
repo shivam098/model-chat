@@ -271,6 +271,32 @@ export class UploadStore {
     media.scheduleIndex();
     return { id, replaced: replaced.map(row => row.id) };
   }
+  /**
+   * A camera or screen frame from voice mode, saved as an ordinary upload of the chat (in its media folder) and ready at once:
+   * it never waits in the processing queue. `analysis` is the model's copy (normalised JPEG), stored like any image upload's.
+   */
+  storeVoiceFrame(context: AccessContext, chatId: string, name: string, bytes: Buffer, analysis: Buffer, notes: string) {
+    this.store.chat(context.subject.id, chatId);
+    const db = this.store.db, media = this.store.media;
+    const saved = media.save(chatId, name, bytes, []);
+    const id = randomUUID();
+    try {
+      db.transaction(() => {
+        this.store.chat(context.subject.id, chatId);
+        const now = Date.now();
+        db.prepare("INSERT INTO app_file(id,chatId,messageId,name,size,characters,notes,text,bytes,createdAt,mimeType,storagePath,contentHash) VALUES (?,?,NULL,?,?,0,?,'',x'',?,'image/jpeg',?,?)")
+          .run(id, chatId, name, bytes.length, notes, now, saved.path, saved.sha256);
+        db.prepare("INSERT INTO app_file_job(fileId,actorId,subjectId,sessionId,delegationId,extension,status,stage,progress,completeUpload,attempts,expectedSize,createdAt,updatedAt) VALUES (?,?,?,?,?,'jpg','ready','Ready',1,1,0,?,?,?)")
+          .run(id, context.actor.id, context.subject.id, context.sessionId, context.delegationId, bytes.length, now, now);
+        db.prepare("INSERT INTO app_analysis_image VALUES (?,?,?)").run(id, "image/jpeg", analysis);
+      })();
+    } catch (error) {
+      media.remove(saved.path);
+      throw error;
+    }
+    media.scheduleIndex();
+    return id;
+  }
 }
 
 export function fileTextPage(db: Database.Database, fileId: string, cursor = 0) {

@@ -31,14 +31,14 @@ export function hasSessionReply(sessionId: string) {
 export function stopSessionReplies(sessionId: string) {
   for (const job of active.values()) if (job.sessionId === sessionId) job.controller.abort();
 }
-export function createChatStream(store: Store, userId: string, chatId: string, content: string, model: string, fileIds: string[], prompt: string, runner: ReplyRunner, requestSignal: AbortSignal, security?: StreamSecurity, images?: NativeImage[], options: { silenceMs?: number; thinking?: string | null; edit?: { editOf: string; keepFileIds?: string[] }; memory?: MemoryProbe } = {}) {
+export function createChatStream(store: Store, userId: string, chatId: string, content: string, model: string, fileIds: string[], prompt: string, runner: ReplyRunner, requestSignal: AbortSignal, security?: StreamSecurity, images?: NativeImage[], options: { silenceMs?: number; thinking?: string | null; edit?: { editOf: string; keepFileIds?: string[] }; memory?: MemoryProbe; voice?: boolean } = {}) {
   const silenceMs = options.silenceMs ?? REPLY_SILENCE_MS;
   // Any number of chats can generate at once; each chat runs one reply at a time (the composer keeps the next message as a draft).
   if (active.has(chatId)) throw new AppError(409, "A reply is already running in this chat.");
   const controller = new AbortController();
   const turn = store.db.transaction(() => {
     security?.check();
-    const turn = store.beginTurn(userId, chatId, content, model, fileIds, options.thinking, options.edit);
+    const turn = store.beginTurn(userId, chatId, content, model, fileIds, options.thinking, options.edit, options.voice);
     security?.accepted(turn.user.id, turn.assistant.id);
     return turn;
   })();

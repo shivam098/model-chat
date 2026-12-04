@@ -1,0 +1,58 @@
+{
+  "format": "WAV, PCM 16-bit little-endian, mono, 16000 Hz; speech then about 2 s of digital silence.",
+  "chromium": "Use --use-fake-device-for-media-stream --use-file-for-fake-audio-capture=<wav> (WAV only; the file loops unless the path ends in %noloop) and --use-file-for-fake-video-capture=camera.y4m (YUV4MPEG2 4:2:0, 320x240, 10 fps, 4 frames, loops).",
+  "camera": {
+    "file": "camera.y4m",
+    "shows": "The words BANANA and 42 in large black letters on a pale yellow background (plus a small moving red square).",
+    "source": "Generated with Pillow; no third-party content."
+  },
+  "attribution": "FLEURS: Conneau et al., 'FLEURS: Few-shot Learning Evaluation of Universal Representations of Speech', 2022. Licensed CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Changes: trimmed, converted to 16-bit, silence appended.",
+  "audio": [
+    {
+      "file": "en.wav",
+      "language": "en",
+      "text": "Many people don't think about them as dinosaurs because they have feathers and can fly.",
+      "seconds": 5.88,
+      "speechEndsAt": 3.73,
+      "trailingSilence": 2.0,
+      "synthetic": false,
+      "source": "Google FLEURS (https://huggingface.co/datasets/google/fleurs), CC BY 4.0, en_us test utterance id 1972; trimmed to the speech and 2 s of silence appended.",
+      "mustContain": [
+        "dinosaurs",
+        "feathers"
+      ],
+      "observedTranscript": "Many people don't think about them as dinosaurs because they have feathers and can fly."
+    },
+    {
+      "file": "hi.wav",
+      "language": "hi",
+      "text": "अपनी सरकार के अलावा आप अन्य देशों की सरकारों की सलाह ले सकते हैं.",
+      "seconds": 6.88,
+      "speechEndsAt": 4.73,
+      "trailingSilence": 2.0,
+      "synthetic": false,
+      "source": "Google FLEURS (https://huggingface.co/datasets/google/fleurs), CC BY 4.0, hi_in test utterance id 1666; first sentence only, then 2 s of silence appended.",
+      "mustContain": [
+        "सरकार",
+        "देशों"
+      ],
+      "observedTranscript": "अपनी सरकार के अलावा आप अन्य देशों की सरकारों की सला ले सकते हैं।"
+    },
+    {
+      "file": "hinglish.wav",
+      "language": "hi",
+      "text": "मुझे कल की meeting का summary भेज दो, please.",
+      "seconds": 5.61,
+      "speechEndsAt": 3.61,
+      "trailingSilence": 2.0,
+      "synthetic": true,
+      "source": "Synthetic: Kokoro-82M v1.0 (Apache-2.0) voice hf_alpha via scripts/voice-worker.py; no real Hinglish recording was available.",
+      "mustContain": [
+        "meeting",
+        "please"
+      ],
+      "observedTranscript": "मुझे कल की meeting का समरी भेजदो, please."
+    }
+  ],
+  "observedWith": "scripts/voice-worker.py --role stt, large-v3-turbo int8, beam 1, trimmed window + 1 s pad, 8 threads (2026-12-04)."
+}

@@ -201,7 +201,7 @@ export async function imageAccess(): Promise<ImageAccess> {
     }
   })();
 }
-export function safeSessionConfig(model: string, directory: string, sessionId: string, tools: Tool[] = [], toolInstruction?: string, reasoningEffort?: ThinkingLevel, webSearch = false, extra: { hooks?: SessionConfig["hooks"]; pageReader?: boolean; images?: ImageAccess } = {}): SessionConfig {
+export function safeSessionConfig(model: string, directory: string, sessionId: string, tools: Tool[] = [], toolInstruction?: string, reasoningEffort?: ThinkingLevel, webSearch = false, extra: { hooks?: SessionConfig["hooks"]; pageReader?: boolean; images?: ImageAccess; style?: string } = {}): SessionConfig {
   const allowed = new Set(tools.map(tool => tool.name));
   const images = extra.images === "available";
   return {
@@ -216,7 +216,8 @@ export function safeSessionConfig(model: string, directory: string, sessionId: s
     availableTools: [...tools.map(tool => `custom:${tool.name}`), ...(webSearch ? [`mcp:${WEB_TOOL}`] : []), ...(images ? [`builtin:${IMAGE_TOOL}`] : [])],
     excludedTools: [...(images ? [] : ["builtin:*"]), ...(webSearch ? [] : ["mcp:*"]), ...(tools.length ? [] : ["custom:*"])],
     // The runtime's built-in GitHub MCP server starts only for web-enabled chats, limited to its web search toolset; the filter above admits only web_search.
-    ...(webSearch ? { githubMcpToolConfig: { additionalToolsets: ["web_search"] }, toolSearch: { enabled: false } } : {}),
+    // Without web search it isn't started at all: its tools are excluded anyway, and starting it delays the first token by about 1.5 s.
+    ...(webSearch ? { githubMcpToolConfig: { additionalToolsets: ["web_search"] }, toolSearch: { enabled: false } } : { disabledMcpServers: [WEB_SERVER] }),
     // Images come back in the tool result (saved once, in the media folder), without a "Made with AI" label.
     ...(images ? { imageGeneration: { enabled: true, watermark: false, saveToDisk: false } } : {}),
     tools,
@@ -246,7 +247,7 @@ export function safeSessionConfig(model: string, directory: string, sessionId: s
     streaming: true,
     systemMessage: { mode: "replace", content: systemInstruction(tools.length ? toolInstruction : undefined, webSearch, extra.pageReader,
       images ? imageInstruction(tools.some(tool => tool.name === "run_python")) : extra.images === "unavailable" ? IMAGES_UNAVAILABLE : undefined,
-      tools.some(tool => tool.name.startsWith("browser_"))) },
+      tools.some(tool => tool.name.startsWith("browser_"))) + (extra.style ? `\n${extra.style}` : "") },
     onPermissionRequest: request => (request.kind === "custom-tool" && allowed.has(request.toolName))
       || (webSearch && request.kind === "mcp" && request.serverName === WEB_SERVER && request.toolName === WEB_TOOL)
       || (images && imagePermission(request))
@@ -299,6 +300,15 @@ export interface ReplyInput {
   onImage?: (image: GeneratedImage) => void;
   /** What one image-model call cost, from its usage report (AI credits; billed separately from the chat model). */
   onImageUsage?: (usage: { credits: number | null; imageTokens: number | null; outputTokens: number | null; model: string }) => void;
+  /** Extra system instruction for this turn (voice mode's spoken style). */
+  style?: string;
+  /** A session started ahead of the turn with exactly this turn's configuration (voice mode); used only if it matches, and closed by this reply. */
+  prepared?: PreparedSession;
+  /**
+   * A reply started before its turn was confirmed (voice mode's speculative start): holds an action with side effects, such as saving
+   * a generated image or running code, until the reply is accepted; it never runs if the reply is discarded. Absent: act at once.
+   */
+  defer?: (action: () => void) => void;
 }
 export type ReplyRunner = (input: ReplyInput) => Promise<void>;
 // Without an explicit level the runtime requests no reasoning; "medium" lets models think when a question warrants it.
@@ -360,11 +370,11 @@ export function unexpectedTool(tools: { name: string; mcpServerName?: string }[]
     ? !(webSearch && tool.mcpServerName === WEB_SERVER && tool.name === WEB_TOOL)
     : !customNames.includes(tool.name))?.name ?? null;
 }
-export const runCopilotReply: ReplyRunner = async ({ model, prompt, signal, onDelta, onReplace, images, authorize, onActivity, onProgress, tools = [], toolInstruction, reasoningEffort, onReasoning, webSearch = false, onWeb, pageReader = false, preToolUse, onSessionEvent, imageGeneration, onImage, onImageUsage }) => {
+export const runCopilotReply: ReplyRunner = async ({ model, prompt, signal, onDelta, onReplace, images, authorize, onActivity, onProgress, tools = [], toolInstruction, reasoningEffort, onReasoning, webSearch = false, onWeb, pageReader = false, preToolUse, onSessionEvent, imageGeneration, onImage, onImageUsage, style, prepared }) => {
   const imageTool = imageGeneration === "available";
   onActivity?.();
-  const sessionId = `modelchat-${randomUUID()}`;
-  const directory = path.join(copilotHome, "requests", sessionId);
+  let sessionId = `modelchat-${randomUUID()}`;
+  let directory = path.join(copilotHome, "requests", sessionId);
   await mkdir(directory, { recursive: true, mode: 0o700 });
   let client: CopilotClient | undefined;
   let session: CopilotSession | undefined;
@@ -377,19 +387,27 @@ export const runCopilotReply: ReplyRunner = async ({ model, prompt, signal, onDe
   try {
     signal.throwIfAborted();
     authorize?.();
-    client = await createClient();
-    signal.throwIfAborted();
     const hooks: SessionConfig["hooks"] = preToolUse ? {
       onPreToolUse: input => {
         const reason = preToolUse(input.toolName, input.toolArgs);
         return reason ? { permissionDecision: "deny", permissionDecisionReason: reason } : undefined;
       },
     } : undefined;
-    session = await deadline(client.createSession(safeSessionConfig(model, directory, sessionId, tools, toolInstruction, reasoningEffort, webSearch, { hooks, pageReader, images: imageGeneration })), 30_000);
-    signal.throwIfAborted();
-    await deadline(session.rpc.tools.initializeAndValidate(), 15_000);
-    const metadata = await deadline(session.rpc.tools.getCurrentMetadata(), 15_000);
-    verifyToolMetadata(metadata.tools, [...tools.map(tool => tool.name), ...(imageTool ? [IMAGE_TOOL] : [])]);
+    const config = safeSessionConfig(model, directory, sessionId, tools, toolInstruction, reasoningEffort, webSearch, { hooks, pageReader, images: imageGeneration, style });
+    // A session started earlier is used only when its whole configuration is this turn's and nothing has used it yet.
+    if (prepared && !hooks && prepared.key === sessionKey(config) && prepared.claim()) {
+      await rm(directory, { recursive: true, force: true });
+      ({ client, session, sessionId, directory } = prepared);
+      await prepared.ready;
+    } else {
+      client = await createClient();
+      signal.throwIfAborted();
+      session = await deadline(client.createSession(config), 30_000);
+      signal.throwIfAborted();
+      await deadline(session.rpc.tools.initializeAndValidate(), 15_000);
+      const metadata = await deadline(session.rpc.tools.getCurrentMetadata(), 15_000);
+      verifyToolMetadata(metadata.tools, [...tools.map(tool => tool.name), ...(imageTool ? [IMAGE_TOOL] : [])]);
+    }
     signal.throwIfAborted();
     authorize?.();
     // Every runtime event (reasoning, text, tool calls, usage, progress) shows the request is still alive.
@@ -510,5 +528,62 @@ export const runCopilotReply: ReplyRunner = async ({ model, prompt, signal, onDe
       await closeClient(client);
     }
     await rm(directory, { recursive: true, force: true });
+  }
+};
+
+/** What decides whether a session started earlier can serve a turn: everything in its configuration except per-session ids, paths and handlers. */
+export function sessionKey(config: SessionConfig) {
+  return JSON.stringify({
+    model: config.model, reasoningEffort: config.reasoningEffort ?? null, availableTools: config.availableTools, excludedTools: config.excludedTools,
+    githubMcpToolConfig: config.githubMcpToolConfig ?? null, disabledMcpServers: config.disabledMcpServers ?? null, imageGeneration: config.imageGeneration ?? null,
+    tools: (config.tools ?? []).map(tool => tool.name), system: config.systemMessage?.content ?? null,
+  });
+}
+/** A Copilot session started before its turn: configured and validated, nothing sent (so no model request and no cost) until a reply claims it. */
+export interface PreparedSession {
+  client: CopilotClient; session: CopilotSession; sessionId: string; directory: string; key: string; tools: Tool[];
+  /** Settles once start-up work begun early (web search's MCP server) has finished; never rejects. */
+  ready: Promise<void>;
+  createdAt: number;
+  /** True once, for the reply that takes the session over (it then closes it); false if it was already claimed or closed. */
+  claim(): boolean;
+  /** Whether a reply took it over. */
+  claimed(): boolean;
+  /** Closes it if no reply claimed it. */
+  close(): Promise<void>;
+}
+export async function prepareSession(input: Pick<ReplyInput, "model" | "tools" | "toolInstruction" | "reasoningEffort" | "webSearch" | "imageGeneration" | "style">): Promise<PreparedSession> {
+  const tools = input.tools ?? [];
+  const sessionId = `modelchat-${randomUUID()}`;
+  const directory = path.join(copilotHome, "requests", sessionId);
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const config = safeSessionConfig(input.model, directory, sessionId, tools, input.toolInstruction, input.reasoningEffort, Boolean(input.webSearch), { images: input.imageGeneration, style: input.style });
+  let client: CopilotClient | undefined;
+  try {
+    client = await createClient();
+    const session = await deadline(client.createSession(config), 30_000);
+    await deadline(session.rpc.tools.initializeAndValidate(), 15_000);
+    verifyToolMetadata((await deadline(session.rpc.tools.getCurrentMetadata(), 15_000)).tools, [...tools.map(tool => tool.name), ...(input.imageGeneration === "available" ? [IMAGE_TOOL] : [])]);
+    // Listing the MCP servers starts web search's server now (it otherwise starts on the first send); it makes no model request.
+    const ready = input.webSearch ? session.rpc.mcp.list().then(() => undefined, () => undefined) : Promise.resolve();
+    let state: "open" | "claimed" | "closed" = "open";
+    const owned = client;
+    return {
+      client: owned, session, sessionId, directory, key: sessionKey(config), tools, ready, createdAt: Date.now(),
+      claim: () => state === "open" ? (state = "claimed", true) : false,
+      claimed: () => state === "claimed",
+      close: async () => {
+        if (state !== "open") return;
+        state = "closed";
+        try { await deadline(session.disconnect(), 5000); await deadline(owned.deleteSession(sessionId), 5000); }
+        catch (error) { console.error("[model-chat] SDK session cleanup failed:", error instanceof Error ? error.name : "Unknown"); }
+        await closeClient(owned);
+        await rm(directory, { recursive: true, force: true });
+      },
+    };
+  } catch (error) {
+    if (client) await closeClient(client);
+    await rm(directory, { recursive: true, force: true });
+    throw copilotError(error);
   }
 };

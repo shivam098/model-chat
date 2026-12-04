@@ -1,0 +1,1085 @@
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+import { Camera, CameraOff, Captions, CaptionsOff, LoaderCircle, Mic, MicOff, PhoneOff, RefreshCw, ScreenShare, Settings2, SwitchCamera, Volume2, X } from "lucide-react";
+import type { Model, VoiceStatus, VoiceStreamEvent } from "@/lib/contracts";
+import {
+  CHUNK_SAMPLES, FRAME_QUALITY, LineSplitter, MAX_CHUNK_SAMPLES, PAUSE_PRESETS, PRE_ROLL_MS, PcmQueue, RecentAudio, Resampler, VOICE_PREFERENCES_KEY,
+  VOICE_SAMPLE_RATE, VOICE_SPEED, VoiceActivityDetector, answerDelaySeconds, backoffMs, captionTail, chooseVoice, fitWithin, floatToPcm16,
+  isPhoneLike, levelDb, orbLevel, pcm16Base64ToFloat32, pcm16ToBytes, readPreferences, type PausePreset, type VadEvent, type VoicePreferences,
+  type VoiceTurnMetrics,
+} from "@/lib/voice-client";
+
+type Api = <T>(url: string, init?: RequestInit) => Promise<T>;
+export type VoicePhase = "connecting" | "listening" | "thinking" | "speaking" | "paused" | "reconnecting" | "error";
+type Visual = "off" | "camera" | "screen";
+type Facing = "user" | "environment";
+export interface VoiceModeProps {
+  /** Created and resumed inside the tap that opened voice mode (see unlockVoiceAudio); the opener closes it afterwards. */
+  audio: AudioContext;
+  status: VoiceStatus;
+  api: Api;
+  /** POSTs and returns the reply stream; a failure before the stream starts throws like `api`. */
+  openStream: (url: string, init: RequestInit) => Promise<Response>;
+  ensureChat: () => Promise<{ id: string }>;
+  refreshChat: (chatId: string) => Promise<void>;
+  models: Model[];
+  model: string;
+  thinking: string | null;
+  onModel: (id: string) => void;
+  onClose: () => void;
+  /** Sign-in and workspace problems, which the chat app handles. */
+  onError: (error: unknown) => void;
+}
+
+/** Turns spoken while voice mode is open, for latency tests: `window.__modelChatVoice`. */
+type VoiceMetrics = { state: VoicePhase | "closed"; turns: VoiceTurnMetrics[] };
+function metrics(): VoiceMetrics {
+  const host = window as Window & { __modelChatVoice?: VoiceMetrics };
+  return (host.__modelChatVoice ??= { state: "closed", turns: [] });
+}
+function record(turn: VoiceTurnMetrics) {
+  const store = metrics();
+  store.turns.push(turn);
+  if (store.turns.length > 50) store.turns.splice(0, store.turns.length - 50);
+}
+
+/**
+ * Call synchronously inside the tap that opens voice mode: iPhones (and some desktop browsers) only let a page play sound from
+ * an AudioContext started by a tap, so it is created and resumed here, with a one-sample silent buffer to unlock it.
+ */
+export function unlockVoiceAudio(): AudioContext | null {
+  const Context = window.AudioContext ?? (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!Context) return null;
+  try {
+    const context = new Context({ latencyHint: "interactive" });
+    void context.resume().catch(() => undefined);
+    const silence = context.createBufferSource();
+    silence.buffer = context.createBuffer(1, 1, context.sampleRate);
+    silence.connect(context.destination);
+    silence.start(0);
+    return context;
+  } catch { return null; }
+}
+
+/** The microphone tap: an AudioWorklet (or, where that's missing, a ScriptProcessor), one per AudioContext. */
+interface Capture { node: AudioNode; listener: ((samples: Float32Array) => void) | null }
+const captures = new WeakMap<AudioContext, Promise<Capture>>();
+function captureFor(context: AudioContext) {
+  let made = captures.get(context);
+  if (!made) {
+    made = createCapture(context);
+    captures.set(context, made);
+    made.catch(() => captures.delete(context));
+  }
+  return made;
+}
+async function createCapture(context: AudioContext): Promise<Capture> {
+  const capture: Capture = { node: context.destination, listener: null };
+  // Capture nodes only run when connected onwards; a muted gain keeps the microphone out of the speakers.
+  const sink = context.createGain();
+  sink.gain.value = 0;
+  sink.connect(context.destination);
+  if (context.audioWorklet && typeof AudioWorkletNode === "function") {
+    await context.audioWorklet.addModule("/voice-capture-worklet.js");
+    const node = new AudioWorkletNode(context, "voice-capture", {
+      numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1], channelCount: 1, channelCountMode: "explicit", channelInterpretation: "speakers",
+      processorOptions: { frameMs: 20 },
+    });
+    node.port.onmessage = (event: MessageEvent<Float32Array>) => capture.listener?.(event.data);
+    node.connect(sink);
+    capture.node = node;
+    return capture;
+  }
+  const processor = context.createScriptProcessor(2048, 1, 1);
+  processor.onaudioprocess = event => capture.listener?.(new Float32Array(event.inputBuffer.getChannelData(0)));
+  processor.connect(sink);
+  capture.node = processor;
+  return capture;
+}
+
+class Problem extends Error {
+  constructor(message: string, readonly retry = true) { super(message); }
+}
+class Dropped extends Error {}
+const LIVE: VoicePhase[] = ["listening", "thinking", "speaking"];
+const ECHO_TAIL_MS = 300;
+/** A possible start of speech that turned out to be noise already warmed the host up this recently: don't ask again. */
+const WARM_REUSE_MS = 5000;
+/** The warm-up normally finished long before you stop talking; a slow one never holds the answer back longer than this. */
+const WARM_WAIT_MS = 1500;
+const errorName = (error: unknown) => (error as { name?: string } | null)?.name ?? "";
+const isAbort = (error: unknown) => errorName(error) === "AbortError";
+const statusOf = (error: unknown) => (error as { status?: number } | null)?.status;
+const errorText = (error: unknown) => error instanceof Error ? error.message : "Something went wrong.";
+function retryable(error: unknown) {
+  // Network failures, and proxy error pages that aren't JSON (the tunnel's 502s), are worth another try.
+  if (error instanceof TypeError || error instanceof SyntaxError) return true;
+  const status = statusOf(error);
+  return status === 408 || status === 429 || (status !== undefined && status >= 500);
+}
+function wait(ms: number, signal?: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) { reject(new DOMException("Stopped.", "AbortError")); return; }
+    const stop = () => { clearTimeout(timer); reject(new DOMException("Stopped.", "AbortError")); };
+    const timer = setTimeout(() => { signal?.removeEventListener("abort", stop); resolve(); }, ms);
+    signal?.addEventListener("abort", stop, { once: true });
+  });
+}
+function whenOnline(signal: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    if (navigator.onLine) { resolve(); return; }
+    const online = () => { window.removeEventListener("online", online); signal.removeEventListener("abort", stop); resolve(); };
+    const stop = () => { window.removeEventListener("online", online); reject(new DOMException("Stopped.", "AbortError")); };
+    window.addEventListener("online", online);
+    signal.addEventListener("abort", stop, { once: true });
+  });
+}
+async function retry<T>(run: () => Promise<T>, signal: AbortSignal, attempts = 5): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try { return await run(); }
+    catch (error) {
+      if (signal.aborted || attempt >= attempts - 1 || !retryable(error)) throw error;
+      await wait(backoffMs(attempt), signal);
+      await whenOnline(signal);
+    }
+  }
+}
+function uuid() {
+  if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+function stopStream(stream: MediaStream) {
+  for (const track of stream.getTracks()) { track.onended = null; track.stop(); }
+}
+/** The audio inputs, to tell a real device change (a headset plugged in) from the list merely refreshing. */
+async function audioInputs() {
+  try {
+    return (await navigator.mediaDevices.enumerateDevices()).filter(device => device.kind === "audioinput")
+      .map(device => `${device.deviceId}:${device.groupId}`).sort().join("|");
+  } catch { return ""; }
+}
+function micProblem(error: unknown) {
+  const name = errorName(error);
+  if (["NotAllowedError", "SecurityError", "PermissionDeniedError"].includes(name)) return new Problem("Microphone access is blocked for Model Chat. Allow the microphone for this site (iPhone: aA › Website Settings, or Settings › Apps › Safari › Microphone; Chrome, Edge and Brave: the icon at the left of the address bar), then tap Try again.");
+  if (["NotFoundError", "OverconstrainedError", "DevicesNotFoundError"].includes(name)) return new Problem("No microphone was found. Connect one, then tap Try again.");
+  if (["NotReadableError", "AbortError", "TrackStartError"].includes(name)) return new Problem("The microphone couldn't start; another app (a call, a recorder) may be using it. Close that app, then tap Try again.");
+  return new Problem(`The microphone couldn't start${name ? ` (${name})` : ""}. Tap Try again.`);
+}
+function visualProblem(error: unknown, kind: Visual) {
+  const name = errorName(error);
+  if (kind === "screen") return `Screen sharing didn't start${name && name !== "Error" ? ` (${name})` : ""}.`;
+  if (["NotAllowedError", "SecurityError"].includes(name)) return "Camera access is blocked. Allow the camera for this site in your browser's settings, then try again.";
+  if (["NotFoundError", "OverconstrainedError"].includes(name)) return "No camera was found.";
+  if (name === "NotReadableError") return "The camera is busy; another app may be using it.";
+  return `The camera couldn't start${name ? ` (${name})` : ""}.`;
+}
+function problemText(error: unknown) {
+  if (error instanceof Problem) return error.message;
+  if (error instanceof TypeError) return "Can't reach Model Chat right now. Check your connection, then tap Try again.";
+  return `Voice mode stopped: ${errorText(error)}`;
+}
+const LANGUAGES: Record<string, string> = { en: "English", hi: "Hindi" };
+function voiceLabel(voice: VoiceStatus["voices"][number]) {
+  const languages = voice.languages.map(code => LANGUAGES[code] || code.toUpperCase()).join(" + ");
+  return [voice.name, languages, voice.gender].filter(Boolean).join(" · ");
+}
+
+/** The model warm-up sent when speech starts. The finish request repeats exactly these values: the host reuses the warm session only when all match. */
+interface WarmParams { chatId: string; model: string; thinking: string | null; web: boolean }
+interface Warmup { key: string; params: Promise<WarmParams>; sent: Promise<void> }
+interface Utterance {
+  turn: string;
+  queue: PcmQueue;
+  confirmed: boolean;
+  /** After a pause, audio waits here: it goes up only if you speak again, so the host can keep its early transcript. */
+  held: boolean;
+  /** The last chunk number sent (-1: none yet). */
+  seq: number;
+  controller: AbortController;
+  warmup: Warmup | null;
+  failed: boolean;
+  metrics: VoiceTurnMetrics;
+}
+interface Reply {
+  turn: Utterance;
+  chatId: string | null;
+  /** The voice session the finish request named, so an interruption can stop exactly this turn. */
+  session: string | null;
+  controller: AbortController;
+  sent: boolean;
+  done: boolean;
+  empty: boolean;
+  interrupted: boolean;
+  lastIndex: number;
+}
+interface EngineView {
+  phase(phase: VoicePhase): void;
+  problem(problem: { text: string; retry: boolean } | null): void;
+  notice(text: string): void;
+  stage(text: string): void;
+  heard(text: string): void;
+  spoken(text: string, append: boolean): void;
+  talking(on: boolean): void;
+  sound(blocked: boolean): void;
+  visual(kind: Visual, facing: Facing): void;
+  delay(seconds: number): void;
+  level(value: number): void;
+}
+
+/**
+ * Everything voice mode does outside React: microphone capture and turn-taking, uploads, the reply stream, gapless playback,
+ * interruptions, camera/screen frames, and recovery from backgrounding, device changes and network drops.
+ */
+class VoiceEngine {
+  private readonly life = new AbortController();
+  private closed = false;
+  private phase: VoicePhase = "connecting";
+  private muted = false;
+  private sessionId: string | null = null;
+  private sessionStart: Promise<string> | null = null;
+  private chatId: string | null = null;
+  private mic: MediaStream | null = null;
+  private micStarting: Promise<void> | null = null;
+  private micStartedAt = 0;
+  private source: MediaStreamAudioSourceNode | null = null;
+  private capture: Capture | null = null;
+  private readonly listen = (samples: Float32Array) => this.onFrame(samples);
+  private readonly vad = new VoiceActivityDetector();
+  private resampler: Resampler;
+  private readonly recent = new RecentAudio(Math.round(VOICE_SAMPLE_RATE * PRE_ROLL_MS / 1000));
+  private utterance: Utterance | null = null;
+  private reply: Reply | null = null;
+  private readonly output: GainNode;
+  private readonly analyser: AnalyserNode;
+  private readonly wave: Float32Array<ArrayBuffer>;
+  private readonly sources = new Set<AudioBufferSourceNode>();
+  private playEnd = 0;
+  private readonly speechTimers = new Set<ReturnType<typeof setTimeout>>();
+  private visualStream: MediaStream | null = null;
+  private visualKind: Visual = "off";
+  private facing: Facing = "user";
+  private resumeCamera = false;
+  private canvas: HTMLCanvasElement | null = null;
+  private raf = 0;
+  private shown = 0;
+  private inputs = "";
+  private deviceTimer: ReturnType<typeof setTimeout> | undefined;
+  private recovering = false;
+  private lastWarm: { id: string; at: number; used: boolean } | null = null;
+
+  constructor(private readonly audio: AudioContext, private readonly props: () => VoiceModeProps, private readonly view: EngineView,
+    private readonly video: () => HTMLVideoElement | null, private prefs: VoicePreferences) {
+    this.resampler = new Resampler(audio.sampleRate);
+    this.vad.setSilence(PAUSE_PRESETS[prefs.pause]);
+    this.output = audio.createGain();
+    this.analyser = audio.createAnalyser();
+    this.analyser.fftSize = 1024;
+    this.wave = new Float32Array(this.analyser.fftSize);
+    this.output.connect(this.analyser);
+    this.analyser.connect(audio.destination);
+    document.addEventListener("visibilitychange", this.onVisibility);
+    window.addEventListener("online", this.onOnline);
+    window.addEventListener("offline", this.onOffline);
+    window.addEventListener("pagehide", this.onPageHide);
+    navigator.mediaDevices?.addEventListener?.("devicechange", this.onDeviceChange);
+    audio.addEventListener("statechange", this.onAudioState);
+    this.raf = requestAnimationFrame(this.tick);
+  }
+
+  async start() {
+    if (this.closed) return;
+    this.view.problem(null);
+    this.setPhase("connecting");
+    if (this.audio.state === "closed") { this.fail(new Problem("Voice mode was closed. Open it again from the message box.", false)); return; }
+    void this.audio.resume().catch(() => undefined);
+    try {
+      await Promise.all([this.session(), this.startMic()]);
+      if (this.closed || this.phase !== "connecting") return;
+      this.setPhase("listening");
+      this.checkSound();
+    } catch (error) { this.fail(error); }
+  }
+  close() {
+    if (this.closed) return;
+    const chatId = this.chatId;
+    this.dropUtterance();
+    this.interrupt(false);
+    this.stopVisual();
+    this.closed = true;
+    this.life.abort();
+    cancelAnimationFrame(this.raf);
+    clearTimeout(this.deviceTimer);
+    document.removeEventListener("visibilitychange", this.onVisibility);
+    window.removeEventListener("online", this.onOnline);
+    window.removeEventListener("offline", this.onOffline);
+    window.removeEventListener("pagehide", this.onPageHide);
+    navigator.mediaDevices?.removeEventListener?.("devicechange", this.onDeviceChange);
+    this.audio.removeEventListener("statechange", this.onAudioState);
+    this.stopMic();
+    this.stopPlayback();
+    if (this.capture?.listener === this.listen) this.capture.listener = null;
+    this.output.disconnect();
+    this.analyser.disconnect();
+    if (this.sessionId) this.deleteSession(this.sessionId);
+    this.sessionId = null;
+    if (chatId) this.afterTurn(chatId);
+    metrics().state = "closed";
+  }
+  /** The orb: continue after a pause, retry, interrupt the answer, or send what you've said now. */
+  tapOrb() {
+    this.enableSound();
+    if (this.phase === "paused") void this.resume();
+    else if (this.phase === "error") void this.start();
+    else if (this.phase === "reconnecting") void this.recover();
+    else if (this.phase === "thinking" || this.phase === "speaking") this.interrupt(true);
+    else if (this.phase === "listening" && this.utterance?.confirmed) this.endNow("manual");
+  }
+  setMuted(on: boolean) {
+    if (this.muted === on) return;
+    if (on) this.endNow("mute");
+    this.muted = on;
+    for (const track of this.mic?.getAudioTracks() ?? []) track.enabled = !on;
+    if (!on) this.vad.restart();
+  }
+  setPrefs(prefs: VoicePreferences) {
+    this.prefs = prefs;
+    this.vad.setSilence(PAUSE_PRESETS[prefs.pause]);
+  }
+  /** Model, thinking or web changed: if you're mid-utterance, warm up again with the new values. */
+  rewarm() {
+    if (this.utterance && !this.closed) this.warm(this.utterance);
+  }
+  enableSound() {
+    void this.audio.resume().then(() => this.checkSound(), () => undefined);
+  }
+  async setVisual(kind: Visual) {
+    if (this.closed) return;
+    this.stopVisual();
+    if (kind === "off") return;
+    try {
+      // Asked for before any await, so the tap still counts as the user's gesture (screen sharing requires one).
+      const stream = await (kind === "camera"
+        ? navigator.mediaDevices.getUserMedia({ video: { facingMode: this.facing, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false })
+        : navigator.mediaDevices.getDisplayMedia({ video: true, audio: false }));
+      if (this.closed || this.phase === "paused") { stopStream(stream); return; }
+      this.stopVisual();
+      this.visualStream = stream;
+      this.visualKind = kind;
+      const track = stream.getVideoTracks()[0];
+      if (track) track.onended = () => { if (this.visualStream === stream) this.stopVisual(); };
+      const video = this.video();
+      if (video) { video.srcObject = stream; void video.play().catch(() => undefined); }
+      this.view.visual(kind, this.facing);
+    } catch (error) {
+      this.view.visual("off", this.facing);
+      // Closing the screen picker without choosing is not an error.
+      if (!(kind === "screen" && errorName(error) === "NotAllowedError")) this.view.notice(visualProblem(error, kind));
+    }
+  }
+  switchCamera() {
+    this.facing = this.facing === "user" ? "environment" : "user";
+    if (this.visualKind === "camera") void this.setVisual("camera");
+    else this.view.visual(this.visualKind, this.facing);
+  }
+
+  private setPhase(phase: VoicePhase) {
+    if (this.closed) return;
+    this.phase = phase;
+    metrics().state = phase;
+    this.view.phase(phase);
+    this.checkSound();
+  }
+  private fail(error: unknown) {
+    if (this.closed || isAbort(error)) return;
+    this.reportAccount(error);
+    this.dropUtterance();
+    this.interrupt(false);
+    this.stopMic();
+    this.view.problem({ text: problemText(error), retry: !(error instanceof Problem) || error.retry });
+    this.setPhase("error");
+  }
+  /** Sign-in and workspace changes go to the chat app, which signs out or switches back as it does everywhere else. */
+  private reportAccount(error: unknown) {
+    const { status, code } = (error ?? {}) as { status?: number; code?: string };
+    if (status === 401 || code === "workspace-changed") this.props().onError(error);
+  }
+  private checkSound() {
+    this.view.sound(!this.closed && this.audio.state !== "running" && LIVE.includes(this.phase));
+  }
+  private web() { return this.prefs.web && this.props().status.webSearch; }
+  private vision() {
+    const props = this.props();
+    return Boolean(props.models.find(model => model.id === props.model)?.vision);
+  }
+  private session(): Promise<string> {
+    if (this.sessionId) return Promise.resolve(this.sessionId);
+    this.sessionStart ??= retry(() => this.props().api<{ sessionId: string }>("/api/voice/sessions", { method: "POST", body: "{}" }), this.life.signal, 3)
+      .then(({ sessionId }) => {
+        if (this.closed) { this.deleteSession(sessionId); throw new DOMException("Voice mode closed.", "AbortError"); }
+        this.sessionId = sessionId;
+        return sessionId;
+      })
+      .finally(() => { this.sessionStart = null; });
+    return this.sessionStart;
+  }
+  private deleteSession(id: string) {
+    void this.props().api(`/api/voice/sessions/${id}`, { method: "DELETE", keepalive: true }).catch(() => undefined);
+  }
+  private chat(): Promise<string> {
+    if (this.chatId) return Promise.resolve(this.chatId);
+    const pending = this.props().ensureChat().then(chat => (this.chatId = chat.id));
+    pending.catch(() => undefined);
+    return pending;
+  }
+  private afterTurn(chatId: string) {
+    void this.props().refreshChat(chatId).catch(error => this.reportAccount(error));
+  }
+
+  // Microphone
+  private startMic(): Promise<void> {
+    this.micStarting ??= this.openMic().finally(() => { this.micStarting = null; });
+    return this.micStarting;
+  }
+  private async openMic() {
+    const devices = navigator.mediaDevices;
+    if (!devices?.getUserMedia) {
+      throw new Problem(window.isSecureContext ? "This browser can't use a microphone here. Try Safari, Chrome, Edge or Brave." : "Voice mode needs Model Chat's secure (https) address.", false);
+    }
+    this.stopMic();
+    let stream: MediaStream;
+    try { stream = await devices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } }); }
+    catch (error) { throw micProblem(error); }
+    let capture: Capture;
+    try { capture = await captureFor(this.audio); }
+    catch (error) { stopStream(stream); throw new Problem(`This browser couldn't process microphone audio (${errorText(error)}).`, false); }
+    if (this.closed || this.phase === "paused") { stopStream(stream); return; }
+    this.capture = capture;
+    capture.listener = this.listen;
+    this.mic = stream;
+    this.micStartedAt = performance.now();
+    this.source = this.audio.createMediaStreamSource(stream);
+    this.source.connect(capture.node);
+    this.resampler = new Resampler(this.audio.sampleRate);
+    this.recent.clear();
+    this.vad.restart();
+    for (const track of stream.getAudioTracks()) {
+      track.enabled = !this.muted;
+      track.onended = () => { if (this.mic === stream) this.micLost(); };
+    }
+    this.inputs = await audioInputs();
+    // Starting the microphone can pause playback on iPhones; it was unlocked by the opening tap, so this resumes it.
+    void this.audio.resume().then(() => this.checkSound(), () => undefined);
+  }
+  private stopMic() {
+    this.source?.disconnect();
+    this.source = null;
+    if (this.mic) stopStream(this.mic);
+    this.mic = null;
+  }
+  private micLost() {
+    if (this.closed || !LIVE.includes(this.phase)) return;
+    this.dropUtterance();
+    if (performance.now() - this.micStartedAt < 2000) { this.fail(new Problem("The microphone keeps stopping. Check it, then tap Try again.")); return; }
+    void this.startMic().catch(error => this.fail(error));
+  }
+  private readonly onDeviceChange = () => {
+    clearTimeout(this.deviceTimer);
+    this.deviceTimer = setTimeout(() => void this.deviceChanged(), 700);
+  };
+  // A headset connected or disconnected: listen on the (new) default microphone.
+  private async deviceChanged() {
+    if (this.closed || !this.mic || !LIVE.includes(this.phase)) return;
+    const inputs = await audioInputs();
+    if (inputs === this.inputs || this.closed) return;
+    this.inputs = inputs;
+    this.dropUtterance();
+    try { await this.startMic(); } catch (error) { this.fail(error); }
+  }
+
+  // Turn-taking
+  private onFrame(samples: Float32Array) {
+    if (this.closed || this.muted || !LIVE.includes(this.phase)) return;
+    const now = performance.now();
+    const pcm = floatToPcm16(this.resampler.process(samples));
+    this.recent.push(pcm);
+    this.utterance?.queue.push(pcm);
+    const events = this.vad.process(samples, this.audio.sampleRate);
+    for (const event of events) this.onVoice(event, now - (this.vad.time - event.at));
+    if (this.utterance) this.pump(this.utterance, false);
+  }
+  private onVoice(event: VadEvent, at: number) {
+    if (event.type === "onset") {
+      this.utterance?.controller.abort();
+      const turn = uuid();
+      const queue = new PcmQueue();
+      queue.push(this.recent.snapshot());
+      this.utterance = { turn, queue, confirmed: false, held: false, seq: -1, controller: new AbortController(), warmup: null, failed: false,
+        metrics: { turn, onset: at, chunks: 0, bytes: 0, frame: false } };
+      // At the very first sound of speech, not when it's confirmed 300 ms later: the warm-up hides seconds of host start-up.
+      this.warm(this.utterance);
+    } else if (event.type === "discard") this.dropUtterance();
+    else if (event.type === "speech") this.confirm(at);
+    else if (event.type === "pause") this.hold();
+    else if (event.type === "resume") { if (this.utterance) this.utterance.held = false; }
+    else this.endUtterance(event.reason, at - event.silenceMs, at);
+  }
+  /** It's speech: interrupt any answer and start uploading (the model warm-up already started at the first sound). */
+  private confirm(at: number) {
+    const utterance = this.utterance;
+    if (!utterance) return;
+    if (this.reply) this.interrupt(true);
+    utterance.confirmed = true;
+    utterance.metrics.confirmed = at;
+    record(utterance.metrics);
+    this.view.talking(true);
+    this.view.heard("");
+    this.view.spoken("", false);
+    this.view.stage("");
+  }
+  /**
+   * Warms up the host's model session for this utterance. The values are fixed here and the finish request repeats them exactly
+   * (chat, model, thinking and web must all match for the host to reuse the session); a change mid-utterance warms up again.
+   * Not tied to the utterance's own abort signal, so noise that is dropped never cancels a warm-up already on its way.
+   */
+  private warm(utterance: Utterance): Warmup {
+    const props = this.props();
+    const choice = { model: props.model, thinking: props.thinking ?? null, web: this.web() };
+    const key = JSON.stringify(choice);
+    if (utterance.warmup?.key === key) return utterance.warmup;
+    const signal = this.life.signal;
+    const params = this.chat().then((chatId): WarmParams => ({ chatId, ...choice }));
+    params.catch(() => undefined);
+    const sent = Promise.all([params, this.session()]).then(async ([warm, session]) => {
+      const id = `${session}:${JSON.stringify(warm)}`;
+      const now = performance.now();
+      if (this.lastWarm?.id === id && !this.lastWarm.used && now - this.lastWarm.at < WARM_REUSE_MS) return;
+      this.lastWarm = { id, at: now, used: false };
+      try {
+        await retry(() => this.props().api(`/api/voice/sessions/${session}/onset`, { method: "POST", signal, body: JSON.stringify(warm) }), signal, 4);
+      } catch (error) {
+        if (this.lastWarm?.id === id) this.lastWarm = null;
+        throw error;
+      }
+    }).catch(error => { if (!isAbort(error)) this.reportAccount(error); });
+    utterance.warmup = { key, params, sent };
+    return utterance.warmup;
+  }
+  private hold() {
+    const utterance = this.utterance;
+    if (!utterance?.confirmed) return;
+    this.pump(utterance, true);
+    utterance.held = true;
+    const seq = utterance.seq;
+    if (seq < 0 || utterance.failed) return;
+    const signal = utterance.controller.signal;
+    // Without a camera or screen picture, the host also starts the reply now (with the warm-up's settings); it's seen only if the turn ends here.
+    const speculate = this.framesOn() ? null : utterance.warmup?.params.catch(() => null) ?? null;
+    void Promise.all([this.session(), speculate])
+      .then(([session, params]) => retry(() => this.props().api(`/api/voice/sessions/${session}/pause`, { method: "POST", signal,
+        body: JSON.stringify({ turn: utterance.turn, seq, ...(params ? { speculate: params } : {}) }) }), signal, 3))
+      .catch(error => { if (!isAbort(error)) this.reportAccount(error); });
+  }
+  private pump(utterance: Utterance, all: boolean) {
+    if (!utterance.confirmed || utterance.held || utterance.failed) return;
+    while (utterance.queue.length && (all || utterance.queue.length >= CHUNK_SAMPLES)) this.sendChunk(utterance, utterance.queue.take(MAX_CHUNK_SAMPLES));
+  }
+  private sendChunk(utterance: Utterance, samples: Int16Array) {
+    const seq = ++utterance.seq;
+    const body = pcm16ToBytes(samples);
+    utterance.metrics.chunks++;
+    utterance.metrics.bytes += body.byteLength;
+    const signal = utterance.controller.signal;
+    void this.session()
+      .then(session => retry(() => this.props().api(`/api/voice/sessions/${session}/audio?turn=${utterance.turn}&seq=${seq}`, {
+        method: "POST", signal, body, headers: { "Content-Type": "application/octet-stream" },
+      }), signal, 6))
+      .catch(error => { if (!isAbort(error) && !signal.aborted) this.uploadFailed(utterance, error); });
+  }
+  private uploadFailed(utterance: Utterance, error: unknown) {
+    if (utterance.failed || this.closed) return;
+    utterance.failed = true;
+    utterance.controller.abort();
+    utterance.metrics.outcome = "error";
+    utterance.metrics.error = errorText(error);
+    // The host no longer knows this session (it restarted): the next turn starts a new one.
+    if (statusOf(error) === 404 || statusOf(error) === 410) this.sessionId = null;
+    this.reportAccount(error);
+    if (this.utterance === utterance) this.dropUtterance();
+    if (error instanceof TypeError) { this.lostConnection(); return; }
+    this.view.notice("Your voice couldn't be sent to the host. Please say that again.");
+  }
+  private dropUtterance() {
+    const utterance = this.utterance;
+    this.utterance = null;
+    utterance?.controller.abort();
+    this.vad.reset();
+    this.view.talking(false);
+  }
+  private endNow(reason: "manual" | "mute") {
+    const utterance = this.utterance;
+    if (!utterance) return;
+    const { silenceMs } = this.vad.cut();
+    if (!utterance.confirmed) { this.dropUtterance(); return; }
+    const now = performance.now();
+    this.endUtterance(reason, now - silenceMs, now);
+  }
+  private endUtterance(reason: NonNullable<VoiceTurnMetrics["endReason"]>, speechEnd: number, at: number) {
+    const utterance = this.utterance;
+    if (!utterance) return;
+    this.utterance = null;
+    this.view.talking(false);
+    if (!utterance.confirmed || utterance.failed) { utterance.controller.abort(); return; }
+    // Audio after a pause is only silence, so it stays here and the host can use the transcript it started at the pause.
+    if (!utterance.held) this.pump(utterance, true);
+    utterance.queue.clear();
+    Object.assign(utterance.metrics, { speechEnd, turnEnd: at, endReason: reason });
+    const frame = this.frame();
+    utterance.metrics.frame = Boolean(frame);
+    void this.runReply(utterance, frame);
+  }
+
+  // The reply
+  private async runReply(utterance: Utterance, frame: string | null) {
+    const reply: Reply = { turn: utterance, chatId: null, session: null, controller: new AbortController(), sent: false, done: false, empty: false, interrupted: false, lastIndex: -1 };
+    const turn = utterance.metrics;
+    this.reply = reply;
+    this.setPhase("thinking");
+    let failure: unknown = null;
+    try {
+      // Picks up a change of model, thinking or web since the first sound; otherwise these are the values the warm-up used.
+      const warmup = this.warm(utterance);
+      const [params, session] = await Promise.all([warmup.params, this.session()]);
+      reply.chatId = params.chatId;
+      reply.session = session;
+      await Promise.race([warmup.sent, wait(WARM_WAIT_MS)]);
+      if (reply.interrupted || this.closed) return;
+      const props = this.props();
+      reply.sent = true;
+      turn.finishSent = performance.now();
+      if (this.lastWarm?.id === `${session}:${JSON.stringify(params)}`) this.lastWarm.used = true;
+      const response = await props.openStream(`/api/chats/${params.chatId}/voice`, {
+        method: "POST", signal: reply.controller.signal,
+        body: JSON.stringify({
+          session, turn: utterance.turn, seq: utterance.seq, model: params.model, thinking: params.thinking, web: params.web,
+          voice: chooseVoice(this.prefs.voice, props.status.voices, props.status.defaultVoice) ?? "", speed: this.prefs.speed, ...(frame ? { frame } : {}),
+        }),
+      });
+      if (!response.body) throw new Problem("This browser couldn't open the reply stream.", false);
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      const lines = new LineSplitter();
+      try {
+        for (;;) {
+          const chunk = await reader.read();
+          for (const line of lines.push(decoder.decode(chunk.value, { stream: !chunk.done }))) this.onReplyEvent(reply, JSON.parse(line) as VoiceStreamEvent);
+          if (chunk.done) break;
+        }
+        for (const line of lines.flush()) this.onReplyEvent(reply, JSON.parse(line) as VoiceStreamEvent);
+      } finally {
+        try { reader.releaseLock(); } catch { /* Still reading after an abort. */ }
+      }
+      if (!reply.done && !reply.empty) throw new Dropped("The reply stream ended early.");
+    } catch (error) { failure = error; }
+    if (reply.interrupted || this.closed || this.reply !== reply) return;
+    if (failure) {
+      if (isAbort(failure)) return;
+      if (failure instanceof Dropped || failure instanceof TypeError) { turn.outcome = "dropped"; this.lostConnection(); return; }
+      turn.outcome = "error";
+      turn.error = errorText(failure);
+      this.reportAccount(failure);
+      this.stopPlayback();
+      this.view.notice(`Couldn't answer: ${errorText(failure)}`);
+    } else {
+      turn.outcome = reply.empty ? "empty" : "done";
+      // Wait until the last sentence has been spoken (or you interrupt).
+      while (!this.closed && this.reply === reply && (this.sources.size > 0 || this.speechTimers.size > 0)) await wait(60);
+      if (reply.interrupted || this.closed || this.reply !== reply) return;
+    }
+    this.reply = null;
+    if (reply.chatId) this.afterTurn(reply.chatId);
+    // The room's echo of the last words fades before ordinary listening thresholds apply again.
+    setTimeout(() => { if (!this.reply) this.vad.setEchoGuard(false); }, ECHO_TAIL_MS);
+    if (this.phase === "thinking" || this.phase === "speaking") this.setPhase("listening");
+  }
+  private onReplyEvent(reply: Reply, item: VoiceStreamEvent) {
+    if (reply.interrupted || this.closed) return;
+    const turn = reply.turn.metrics;
+    const now = performance.now();
+    switch (item.type) {
+      case "transcript": turn.transcript = now; turn.text = item.text; turn.language = item.language; this.view.heard(item.text); break;
+      case "empty": reply.empty = true; turn.transcript ??= now; this.view.notice("Didn't catch that. Still listening."); break;
+      case "delta": case "replace": turn.firstDelta ??= now; break;
+      case "progress": this.view.stage(item.stage); break;
+      case "web": if (item.searching) this.view.stage("Searching the web"); break;
+      case "speech":
+        if (item.index <= reply.lastIndex) break;
+        reply.lastIndex = item.index;
+        turn.firstSpeechReceived ??= now;
+        this.play(reply, item);
+        break;
+      case "notice": this.view.notice(item.text); break;
+      case "timing": turn.timing = { ...turn.timing, ...item.timing }; break;
+      case "done": reply.done = true; turn.done = now; break;
+      case "error": throw new Problem(item.error);
+      default: break;
+    }
+  }
+  /** Queues a sentence right after the previous one, so speech is gapless and starts as soon as the first sentence arrives. */
+  private play(reply: Reply, item: { text: string; pcm: string; sampleRate: number }) {
+    const samples = pcm16Base64ToFloat32(item.pcm);
+    if (!samples.length) return;
+    if (this.audio.state !== "running") this.enableSound();
+    let source: AudioBufferSourceNode;
+    let duration: number;
+    try {
+      const buffer = this.audio.createBuffer(1, samples.length, item.sampleRate);
+      buffer.getChannelData(0).set(samples);
+      source = this.audio.createBufferSource();
+      source.buffer = buffer;
+      duration = buffer.duration;
+    } catch (error) { this.view.notice(`This browser couldn't play the answer (${errorText(error)}).`); return; }
+    source.connect(this.output);
+    const startAt = Math.max(this.audio.currentTime + 0.02, this.playEnd);
+    source.start(startAt);
+    this.playEnd = startAt + duration;
+    this.sources.add(source);
+    source.onended = () => { this.sources.delete(source); source.disconnect(); };
+    this.vad.setEchoGuard(true);
+    const turn = reply.turn.metrics;
+    const timer = setTimeout(() => {
+      this.speechTimers.delete(timer);
+      if (this.reply !== reply || reply.interrupted) return;
+      if (this.phase === "thinking") this.setPhase("speaking");
+      this.view.spoken(item.text, true);
+      if (turn.firstAudioStart === undefined && this.audio.state === "running") {
+        turn.firstAudioStart = this.performanceTime(startAt);
+        const delay = answerDelaySeconds(turn);
+        if (delay !== null) this.view.delay(delay);
+      }
+    }, Math.max(0, (startAt - this.audio.currentTime) * 1000));
+    this.speechTimers.add(timer);
+  }
+  /** When audio scheduled at `contextTime` reaches the speakers, on the performance.now() clock. */
+  private performanceTime(contextTime: number) {
+    const stamp = typeof this.audio.getOutputTimestamp === "function" ? this.audio.getOutputTimestamp() : null;
+    if (stamp?.contextTime !== undefined && stamp.performanceTime) return stamp.performanceTime + (contextTime - stamp.contextTime) * 1000;
+    return performance.now() + (contextTime - this.audio.currentTime + (this.audio.outputLatency || this.audio.baseLatency || 0)) * 1000;
+  }
+  private stopPlayback() {
+    for (const source of this.sources) {
+      source.onended = null;
+      try { source.stop(); } catch { /* Already finished. */ }
+      source.disconnect();
+    }
+    this.sources.clear();
+    this.playEnd = 0;
+    for (const timer of this.speechTimers) clearTimeout(timer);
+    this.speechTimers.clear();
+  }
+  /**
+   * Barge-in or a tap: silence at once, cancel the reply (the host keeps its partial text, as with Stop), and listen. The voice
+   * session's stop cancels this turn even if its reply hasn't started yet; the chat's stop covers a reply already running.
+   */
+  private interrupt(listen: boolean) {
+    this.stopPlayback();
+    this.vad.setEchoGuard(false);
+    const reply = this.reply;
+    this.reply = null;
+    if (!reply) return;
+    reply.interrupted = true;
+    reply.controller.abort();
+    reply.turn.metrics.outcome = "cancelled";
+    const { chatId, session } = reply;
+    if (chatId && reply.sent) {
+      const stops = reply.done ? [] : [
+        ...(session ? [retry(() => this.props().api(`/api/voice/sessions/${session}/stop`, { method: "POST", body: JSON.stringify({ turn: reply.turn.turn }) }), this.life.signal, 3)] : []),
+        retry(() => this.props().api(`/api/chats/${chatId}/stop`, { method: "POST" }), this.life.signal, 3),
+      ];
+      void Promise.allSettled(stops).then(results => {
+        for (const result of results) if (result.status === "rejected") this.reportAccount(result.reason);
+        this.afterTurn(chatId);
+      });
+    }
+    if (listen && (this.phase === "thinking" || this.phase === "speaking")) this.setPhase("listening");
+  }
+
+  // Camera and screen
+  private stopVisual() {
+    if (this.visualStream) stopStream(this.visualStream);
+    this.visualStream = null;
+    this.visualKind = "off";
+    const video = this.video();
+    if (video) video.srcObject = null;
+    this.view.visual("off", this.facing);
+  }
+  /** Whether finishing a turn now would send a camera or screen picture with it. */
+  private framesOn() { return this.visualKind !== "off" && this.vision(); }
+  /** The camera or screen as it is when you finish speaking: JPEG, longest side 1280 px, base64 without a data: prefix. */
+  private frame(): string | null {
+    if (!this.framesOn()) return null;
+    const video = this.video();
+    if (!video || video.readyState < 2 || !video.videoWidth) return null;
+    try {
+      const size = fitWithin(video.videoWidth, video.videoHeight);
+      const canvas = (this.canvas ??= document.createElement("canvas"));
+      canvas.width = size.width;
+      canvas.height = size.height;
+      const context = canvas.getContext("2d");
+      if (!context) return null;
+      context.drawImage(video, 0, 0, size.width, size.height);
+      const prefix = "data:image/jpeg;base64,";
+      const url = canvas.toDataURL("image/jpeg", FRAME_QUALITY);
+      return url.startsWith(prefix) ? url.slice(prefix.length) : null;
+    } catch { return null; }
+  }
+
+  // Backgrounding, network and sound
+  private readonly onVisibility = () => {
+    // While sharing the screen you're probably showing another tab or window, so that keeps going.
+    if (document.visibilityState === "hidden" && this.visualKind !== "screen") this.pause();
+  };
+  private pause() {
+    if (this.closed || this.phase === "paused" || this.phase === "error") return;
+    this.dropUtterance();
+    this.interrupt(false);
+    this.stopMic();
+    this.resumeCamera = this.visualKind === "camera";
+    if (this.resumeCamera) this.stopVisual();
+    this.setPhase("paused");
+  }
+  async resume() {
+    if (this.closed || this.phase !== "paused") return;
+    this.enableSound();
+    this.setPhase("connecting");
+    try {
+      await Promise.all([this.session(), this.startMic()]);
+      if (this.closed || (this.phase as VoicePhase) !== "connecting") return;
+      if (this.resumeCamera) { this.resumeCamera = false; void this.setVisual("camera"); }
+      this.setPhase("listening");
+    } catch (error) { this.fail(error); }
+  }
+  private readonly onPageHide = () => {
+    if (this.sessionId) this.deleteSession(this.sessionId);
+    this.sessionId = null;
+  };
+  private readonly onAudioState = () => {
+    // Safari's "interrupted": a phone call or another app took the audio.
+    if (String(this.audio.state) === "interrupted" && LIVE.includes(this.phase)) this.pause();
+    else this.checkSound();
+  };
+  private readonly onOffline = () => { if (LIVE.includes(this.phase)) this.lostConnection(); };
+  private readonly onOnline = () => { if (this.phase === "reconnecting") void this.recover(); };
+  /** The network dropped: stop, and when it's back, show the saved chat and listen again. The host finishes and saves the answer. */
+  private lostConnection() {
+    if (this.closed || this.phase === "paused" || this.phase === "error") return;
+    const reply = this.reply;
+    this.reply = null;
+    if (reply) {
+      reply.interrupted = true;
+      reply.controller.abort();
+      reply.turn.metrics.outcome = "dropped";
+    }
+    this.stopPlayback();
+    this.vad.setEchoGuard(false);
+    this.dropUtterance();
+    this.setPhase("reconnecting");
+    void this.recover();
+  }
+  private async recover() {
+    if (this.recovering || this.closed) return;
+    this.recovering = true;
+    try {
+      for (let attempt = 0; !this.closed && this.phase === "reconnecting"; attempt++) {
+        await whenOnline(this.life.signal);
+        try {
+          await this.session();
+          if (this.chatId) await this.props().refreshChat(this.chatId);
+          else await this.props().api("/api/voice");
+          if (this.closed || this.phase !== "reconnecting") return;
+          if (!this.mic) await this.startMic();
+          this.vad.restart();
+          this.setPhase("listening");
+          return;
+        } catch (error) {
+          if (isAbort(error)) return;
+          if (!retryable(error)) { this.fail(error); return; }
+          await wait(Math.min(8000, backoffMs(attempt + 1)), this.life.signal);
+        }
+      }
+    } catch { /* Voice mode closed while waiting. */ }
+    finally { this.recovering = false; }
+  }
+  private readonly tick = () => {
+    this.raf = requestAnimationFrame(this.tick);
+    let target = 0;
+    if (this.sources.size && (this.phase === "speaking" || this.phase === "thinking")) {
+      this.analyser.getFloatTimeDomainData(this.wave);
+      target = orbLevel(levelDb(this.wave));
+    } else if (this.phase === "listening" && !this.muted) target = orbLevel(this.vad.lastDb);
+    this.shown += (target - this.shown) * (target > this.shown ? 0.45 : 0.12);
+    this.view.level(this.shown);
+  };
+}
+
+const PAUSE_LABELS: Record<PausePreset, string> = { short: "Short", normal: "Normal", long: "Long" };
+function readSavedPreferences() {
+  try { return readPreferences(window.localStorage.getItem(VOICE_PREFERENCES_KEY)); } catch { return readPreferences(null); }
+}
+/** Saves only the choices you make, so settings you never touched keep following the defaults (which may change). */
+function savePreferences(change: Partial<VoicePreferences>) {
+  try {
+    let saved: unknown = null;
+    try { saved = JSON.parse(window.localStorage.getItem(VOICE_PREFERENCES_KEY) || "null"); } catch { /* Unreadable: replaced below. */ }
+    window.localStorage.setItem(VOICE_PREFERENCES_KEY, JSON.stringify({ ...(saved && typeof saved === "object" ? saved : {}), ...change }));
+  } catch { /* Storage blocked: the choice lasts for this visit. */ }
+}
+
+/**
+ * Full-screen voice chat, like ChatGPT's and Gemini's: talk, pause, and the chat's model answers out loud, sentence by sentence.
+ * Talk (or tap the circle) to interrupt. Turns are saved in the chat like typed ones.
+ */
+export function VoiceMode(props: VoiceModeProps) {
+  const { status, models, model, thinking, onModel, onClose } = props;
+  const latest = useRef(props);
+  latest.current = props;
+  const dialog = useRef<HTMLDialogElement>(null);
+  const orb = useRef<HTMLButtonElement>(null);
+  const video = useRef<HTMLVideoElement>(null);
+  const engine = useRef<VoiceEngine | null>(null);
+  const [phase, setPhase] = useState<VoicePhase>("connecting");
+  const [problem, setProblem] = useState<{ text: string; retry: boolean } | null>(null);
+  const [notice, setNotice] = useState("");
+  const [stage, setStage] = useState("");
+  const [heard, setHeard] = useState("");
+  const [spoken, setSpoken] = useState("");
+  const [talking, setTalking] = useState(false);
+  const [soundBlocked, setSoundBlocked] = useState(false);
+  const [visual, setVisual] = useState<Visual>("off");
+  const [facing, setFacing] = useState<Facing>("user");
+  const [delay, setDelay] = useState<number | null>(null);
+  const [muted, setMuted] = useState(false);
+  const [settings, setSettings] = useState(false);
+  const [prefs, setPrefs] = useState<VoicePreferences>(readSavedPreferences);
+  const prefsRef = useRef(prefs);
+  const [device] = useState(() => ({
+    phone: isPhoneLike(navigator.userAgent, navigator.platform, navigator.maxTouchPoints),
+    camera: typeof navigator.mediaDevices?.getUserMedia === "function",
+    screen: typeof navigator.mediaDevices?.getDisplayMedia === "function",
+  }));
+
+  useEffect(() => {
+    const node = dialog.current;
+    if (node && !node.open) node.showModal();
+    orb.current?.focus();
+    const view: EngineView = {
+      phase: setPhase, problem: setProblem, notice: setNotice, stage: setStage, heard: setHeard, talking: setTalking, sound: setSoundBlocked, delay: setDelay,
+      spoken: (text, append) => setSpoken(previous => append ? captionTail(`${previous} ${text}`, 1200) : text),
+      visual: (kind, side) => { setVisual(kind); setFacing(side); },
+      level: value => orb.current?.style.setProperty("--level", value.toFixed(3)),
+    };
+    const instance = new VoiceEngine(latest.current.audio, () => latest.current, view, () => video.current, prefsRef.current);
+    engine.current = instance;
+    void instance.start();
+    return () => { instance.close(); if (engine.current === instance) engine.current = null; };
+  }, []);
+  useEffect(() => {
+    prefsRef.current = prefs;
+    engine.current?.setPrefs(prefs);
+  }, [prefs]);
+  useEffect(() => { engine.current?.rewarm(); }, [model, thinking, prefs.web, status.webSearch]);
+  useEffect(() => {
+    if (!notice) return;
+    const timer = setTimeout(() => setNotice(""), 7000);
+    return () => clearTimeout(timer);
+  }, [notice]);
+
+  const current = models.find(item => item.id === model);
+  const seeing = models.find(item => item.vision);
+  const voice = chooseVoice(prefs.voice, status.voices, status.defaultVoice);
+  const look = phase === "listening" && muted ? "muted" : phase;
+  const statusText = phase === "connecting" ? "Connecting…"
+    : phase === "listening" ? muted ? "Muted" : talking ? "Listening…" : "Listening"
+    : phase === "thinking" ? `${stage.replace(/[.…\s]+$/, "") || "Thinking"}…`
+    : phase === "speaking" ? "Speaking"
+    : phase === "paused" ? "Paused — tap to continue"
+    : phase === "reconnecting" ? "Reconnecting…"
+    : "Voice chat stopped";
+  const hint = phase === "listening" ? muted ? "Unmute to talk." : talking ? "Pause when you're done, or tap the circle to send now." : "Talk naturally, in English, Hindi or both."
+    : phase === "speaking" ? "Talk or tap the circle to interrupt."
+    : phase === "thinking" ? "Tap the circle to cancel."
+    : phase === "reconnecting" ? "Waiting for the connection to Model Chat. Your answer is saved in the chat." : "";
+  const orbLabel = phase === "paused" ? "Continue voice chat" : phase === "error" ? "Try again" : phase === "reconnecting" ? "Reconnect now"
+    : phase === "thinking" || phase === "speaking" ? "Interrupt the answer" : talking ? "Send what I said now" : "Voice chat";
+  const orbIcon = look === "muted" ? <MicOff size={28} /> : look === "paused" ? <Mic size={28} /> : look === "error" ? <RefreshCw size={28} />
+    : look === "connecting" || look === "reconnecting" ? <LoaderCircle className="spin" size={28} /> : null;
+  const update = (change: Partial<VoicePreferences>) => {
+    setPrefs(previous => ({ ...previous, ...change }));
+    savePreferences(change);
+  };
+
+  return <dialog ref={dialog} className="voice-mode" aria-label="Voice chat" data-phase={phase} onCancel={event => { event.preventDefault(); onClose(); }}>
+    <header className="voice-top">
+      <div className="voice-title"><strong>Voice chat</strong><small>{current?.name || model}</small></div>
+      <button type="button" className="voice-icon" aria-label="Voice settings" title="Voice settings" aria-expanded={settings} aria-controls="voice-settings" onClick={() => setSettings(value => !value)}><Settings2 size={20} /></button>
+    </header>
+    <video ref={video} className={`voice-preview ${visual === "camera" && facing === "user" ? "mirrored" : ""}`} hidden={visual === "off"} playsInline muted autoPlay
+      aria-label={visual === "screen" ? "Your shared screen" : "Your camera"} />
+    <div className="voice-stage">
+      <button ref={orb} type="button" className="voice-orb" data-look={look} aria-label={orbLabel} title={orbLabel} onClick={() => engine.current?.tapOrb()}>
+        <span className="voice-orb-ring" aria-hidden="true" /><span className="voice-orb-core" aria-hidden="true" />
+        {orbIcon && <span className="voice-orb-icon" aria-hidden="true">{orbIcon}</span>}
+      </button>
+      <p className="voice-status" role="status">{statusText}</p>
+      {hint && <p className="voice-hint">{hint}</p>}
+      {problem && <div className="voice-problem" role="alert"><p>{problem.text}</p>
+        {problem.retry && <button type="button" className="primary-button" onClick={() => void engine.current?.start()}><RefreshCw size={16} aria-hidden="true" />Try again</button>}</div>}
+      {soundBlocked && !problem && <button type="button" className="voice-pill" onClick={() => engine.current?.enableSound()}><Volume2 size={16} aria-hidden="true" />Tap to turn on sound</button>}
+      {visual !== "off" && !current?.vision && <div className="voice-pill warn" role="status">
+        <span>{current?.name || "This model"} can&apos;t see images, so your {visual === "camera" ? "camera" : "screen"} isn&apos;t sent.{seeing ? "" : " None of your models can."}</span>
+        {seeing && <button type="button" className="text-button" onClick={() => onModel(seeing.id)}>Use {seeing.name}</button>}
+      </div>}
+      {notice && <p className="voice-notice" role="status">{notice}</p>}
+      {prefs.captions && (heard || spoken) && <div className="voice-captions">
+        {heard && <p className="voice-caption-you"><span className="sr-only">You said: </span>{heard}</p>}
+        {spoken && <p className="voice-caption-reply"><span className="sr-only">Answer: </span>{captionTail(spoken)}</p>}
+      </div>}
+    </div>
+    {settings && <section id="voice-settings" className="voice-settings" aria-label="Voice settings">
+      <div className="voice-settings-head"><h2>Voice settings</h2>
+        <button type="button" className="voice-icon" aria-label="Close voice settings" onClick={() => setSettings(false)}><X size={16} /></button></div>
+      {status.voices.length > 0 && <label className="voice-field"><span>Voice</span>
+        <select value={voice ?? ""} onChange={event => update({ voice: event.target.value })}>
+          {status.voices.map(item => <option key={item.id} value={item.id}>{voiceLabel(item)}</option>)}
+        </select></label>}
+      <label className="voice-field"><span>Speed <output>{prefs.speed.toFixed(2)}×</output></span>
+        <input type="range" min={VOICE_SPEED.min} max={VOICE_SPEED.max} step={VOICE_SPEED.step} value={prefs.speed} onChange={event => update({ speed: Number(event.target.value) })} /></label>
+      <div className="voice-field"><span id="voice-pause-label">Pause before I answer</span>
+        <div className="voice-segments" role="group" aria-labelledby="voice-pause-label">
+          {(Object.keys(PAUSE_PRESETS) as PausePreset[]).map(option => <button key={option} type="button" aria-pressed={prefs.pause === option} onClick={() => update({ pause: option })}>
+            {PAUSE_LABELS[option]}<small>{(PAUSE_PRESETS[option] / 1000).toFixed(1)} s</small></button>)}
+        </div></div>
+      {status.webSearch && <label className="voice-switch"><input type="checkbox" role="switch" checked={prefs.web} onChange={event => update({ web: event.target.checked })} />
+        <span>Search the web</span></label>}
+      <p className="voice-latency">{delay !== null ? `Answer started ${delay.toFixed(1)} s after you stopped.` : "How long answers take to start shows here after the first one."}</p>
+      <p className="voice-note">Your speech becomes text on the host computer; only that text (and a camera or screen picture, when one is on) goes to Copilot. Answers are spoken by voices on the host. No audio is kept; the conversation is saved in this chat.</p>
+    </section>}
+    <footer className="voice-controls">
+      {device.camera && <button type="button" className="voice-control" aria-label="Camera" aria-pressed={visual === "camera"} title={visual === "camera" ? "Turn the camera off" : "Show the model what your camera sees"}
+        onClick={() => void engine.current?.setVisual(visual === "camera" ? "off" : "camera")}>{visual === "camera" ? <Camera size={22} /> : <CameraOff size={22} />}</button>}
+      {device.camera && device.phone && visual === "camera" && <button type="button" className="voice-control" aria-label={facing === "user" ? "Use the back camera" : "Use the front camera"}
+        title="Switch camera" onClick={() => engine.current?.switchCamera()}><SwitchCamera size={22} /></button>}
+      {device.screen && !device.phone && <button type="button" className="voice-control" aria-label="Share screen" aria-pressed={visual === "screen"} title={visual === "screen" ? "Stop sharing your screen" : "Show the model your screen"}
+        onClick={() => void engine.current?.setVisual(visual === "screen" ? "off" : "screen")}><ScreenShare size={22} /></button>}
+      <button type="button" className="voice-control" aria-label="Captions" aria-pressed={prefs.captions} title={prefs.captions ? "Hide captions" : "Show captions"}
+        onClick={() => update({ captions: !prefs.captions })}>{prefs.captions ? <Captions size={22} /> : <CaptionsOff size={22} />}</button>
+      <button type="button" className="voice-control mute" aria-label="Mute" aria-pressed={muted} title={muted ? "Unmute the microphone" : "Mute the microphone"}
+        onClick={() => { const next = !muted; setMuted(next); engine.current?.setMuted(next); }}>{muted ? <MicOff size={22} /> : <Mic size={22} />}</button>
+      <button type="button" className="voice-control end" aria-label="End voice chat" title="End voice chat (Esc)" onClick={onClose}><PhoneOff size={22} /></button>
+    </footer>
+  </dialog>;
+}

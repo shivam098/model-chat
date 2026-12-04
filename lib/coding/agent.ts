@@ -8,6 +8,7 @@ import type { Chat, CodeEvent } from "../contracts";
 import { closeClient, copilotError, copilotHomeDirectory, copilotSessionToken, createMessageAccumulator, deadline, type ReplyRunner } from "../copilot";
 import { isolatedRuntimeEnvironment } from "../copilot-account";
 import { AppError } from "../errors";
+import { WEB_SERVER } from "../web-search";
 import type { ThinkingLevel } from "../thinking";
 import { applyDecision, emptyAllowances, gate, type Allowances, type ApprovalCard, type Decision } from "./policy";
 import { isBlockedPath } from "./paths";
@@ -76,7 +77,8 @@ function codingSessionConfig(model: string, project: string, sessionId: string, 
     ...(effort ? { reasoningEffort: effort as SdkEffort, ...(effort === "none" ? {} : { reasoningSummary: "detailed" as const }) } : {}),
     availableTools: CODE_TOOLS.map(name => `builtin:${name}`),
     excludedTools: ["mcp:*", "custom:*"],
-    tools: [], mcpServers: {}, customAgents: [], includedBuiltinSkills: [], skillDirectories: [], hooks: {},
+    // MCP tools are excluded, so the built-in GitHub MCP server isn't started either (it would delay the first token).
+    tools: [], mcpServers: {}, disabledMcpServers: [WEB_SERVER], customAgents: [], includedBuiltinSkills: [], skillDirectories: [], hooks: {},
     enableConfigDiscovery: false, skipCustomInstructions: true, enableOnDemandInstructionDiscovery: false, enableFileHooks: false,
     enableHostGitOperations: false, enableSessionStore: false, enableSkills: false, enableSessionTelemetry: false,
     skipEmbeddingRetrieval: true, embeddingCacheStorage: "in-memory", memory: { enabled: false }, infiniteSessions: { enabled: true },

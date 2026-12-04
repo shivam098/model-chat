@@ -70,6 +70,8 @@ export interface Message {
   siblings?: string[];
   /** On a reply whose request summarised older turns to fit the model's context. */
   contextNote?: string;
+  /** A spoken turn from voice mode: the user message is the transcript (no audio is kept), and its reply was spoken. */
+  voice?: boolean;
 }
 export interface WebSource { url: string; title: string; cited?: boolean }
 export type ResearchState = "planning" | "awaiting_start" | "running" | "writing" | "complete" | "cancelled" | "error";
@@ -147,3 +149,31 @@ export type StreamEvent =
   | { type: "attachments" }
   | { type: "done"; message: Message }
   | { type: "error"; error: string };
+
+/** Voice mode's catalogue and availability (GET /api/voice). */
+export interface VoiceStatus {
+  available: boolean;
+  /** Why voice mode isn't available (not set up on the host, or acting as another user). */
+  reason: string | null;
+  voices: { id: string; name: string; languages: string[]; gender: string }[];
+  defaultVoice: string | null;
+  /** This account may use web search, so voice mode can offer its "Search the web" switch. */
+  webSearch: boolean;
+}
+/** Server timings for one voice turn, in milliseconds from when the server received the finish request. */
+export interface VoiceTiming {
+  audioWait?: number; transcribe?: number; firstToken?: number; firstSpeech?: number; reusedTranscript?: boolean; prewarmed?: boolean;
+  /** The reply was the one started speculatively at the pause; `speculations` counts those the turn started (each a Copilot request). */
+  speculative?: boolean; speculations?: number;
+}
+/**
+ * POST /api/chats/:chatId/voice streams these, mixed with the ordinary reply events (start, delta, done...): first the transcript
+ * (or "empty" when nothing was said, and then no message is created), then the reply, with its speech chunks in order.
+ */
+export type VoiceStreamEvent = StreamEvent
+  | { type: "transcript"; text: string; language: "en" | "hi" }
+  | { type: "empty" }
+  | { type: "speech"; index: number; text: string; pcm: string; sampleRate: number }
+  | { type: "speech-done" }
+  | { type: "notice"; text: string }
+  | { type: "timing"; timing: VoiceTiming };

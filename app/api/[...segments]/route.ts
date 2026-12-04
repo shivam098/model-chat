@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { createHash } from "node:crypto";
+import type { Tool } from "@github/copilot-sdk";
 import { authFor } from "@/lib/auth";
 import { getStore } from "@/lib/store";
 import { AccessService, type AccessContext } from "@/lib/access";
@@ -7,7 +8,7 @@ import { AppError, errorResponse } from "@/lib/errors";
 import { assertLocalRequest, readBytes, readJson, requireAccess } from "@/lib/http";
 import { LIMITS, MESSAGE_BODY_BYTES } from "@/lib/contracts";
 import { validateFileName } from "@/lib/files";
-import { imageAccess, listModels, modelLevels, replyReasoningEffort, runCopilotReply, type ReplyRunner } from "@/lib/copilot";
+import { imageAccess, listModels, modelLevels, prepareSession, replyReasoningEffort, runCopilotReply, type PreparedSession, type ReplyInput, type ReplyRunner } from "@/lib/copilot";
 import { IMAGE_EXTENSIONS, IMAGE_STAGE, imageFileName } from "@/lib/image-tool";
 import { browserAvailability, openBrowser, type BrowserSession, type ReplyBinding } from "@/lib/browser/session";
 import { browserInstruction, createBrowserTools } from "@/lib/browser/tools";
@@ -19,7 +20,12 @@ import { codeToolInstruction, createCodeTool, previewMatches } from "@/lib/code-
 import { sandboxConfig, sandboxStatus } from "@/lib/sandbox";
 import { webSearchStatus } from "@/lib/web-search";
 import { beginResearch, cancelResearch, researchAllowed, startResearch } from "@/lib/research";
-import { THINKING_LEVELS } from "@/lib/thinking";
+import { THINKING_LEVELS, type ThinkingLevel } from "@/lib/thinking";
+import { handleVoiceApi, VOICE_ACTING, type PrepareVoiceTurn, type SpeculateVoiceTurn } from "@/lib/voice/routes";
+import { voiceSession, type VoicePlan } from "@/lib/voice/session";
+import { accepted, Speculation } from "@/lib/voice/speculation";
+import { VOICE_STYLE } from "@/lib/voice/speech-text";
+import { voiceTurn } from "@/lib/voice/turn";
 import { createChatStream, stopReply, stopSessionReplies, hasSessionReply, type StreamSecurity } from "@/lib/stream";
 import { disposeCodeChat, handleCodeApi, handleCodeMessage } from "@/lib/coding/routes";
 import { hasCodeSession } from "@/lib/coding/agent";
@@ -51,6 +57,19 @@ const draftSchema = z.object({
   chatId: z.uuid().optional(), draft: z.string().max(LIMITS.inputCharacters), model: z.string().max(128).optional(), thinking: z.enum(THINKING_LEVELS).optional(),
 }).strict();
 const pagination = z.coerce.number().int().min(0).max(100_000);
+/** A camera or screen frame of up to about 3 MB (base64). */
+const VOICE_FRAME_BASE64 = 4_000_000;
+type ReplyRequest = { content: string; model: string; thinking?: ThinkingLevel; fileIds: string[]; browser: boolean; editOf?: string; keepFileIds: string[] };
+/** Runs an action with side effects now, or (a reply started speculatively in voice mode) once its turn adopts the reply. */
+const later = (input: ReplyInput, action: () => void) => input.defer ? input.defer(action) : action();
+/** A voice reply's tool runs only once its turn has adopted the reply (at once for an ordinary one); see Speculation. */
+function afterAcceptance(tool: Tool, input: () => ReplyInput): Tool {
+  const handler = tool.handler;
+  if (!handler) return tool;
+  return { ...tool, handler: async (...args: Parameters<NonNullable<Tool["handler"]>>) => { await accepted(input()); return handler(...args); } } as Tool;
+}
+type ModelInfo = Awaited<ReturnType<typeof listModels>>[number];
+const voicePlanKey = (chatId: string, model: string, thinking: ThinkingLevel | undefined, web: boolean) => JSON.stringify([chatId, model, thinking ?? null, web]);
 
 async function handle(request: Request, routeContext: RouteContext): Promise<Response> {
   let access: AccessContext | null = null;
@@ -185,6 +204,180 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
     }
     if (s[0] === "code") return await handleCodeApi(request, s, ctx, guard, store);
     if (s[0] === "browser") return await handleBrowserApi(request, s, ctx, guard, store);
+    const streamSecurity: StreamSecurity = {
+      actorId: ctx.actor.id, sessionId: ctx.sessionId, check: () => { guard.check(ctx); },
+      accepted: (userMessageId, assistantId) => {
+        guard.record(ctx, "message.send", userMessageId, "allowed");
+        guard.record(ctx, "message.begin", assistantId, "allowed");
+      },
+      finished: (messageId, status, lost) => guard.record(ctx, "message.finish", messageId, lost ? "denied" : status === "error" ? "error" : "allowed", lost ? "access_ended" : status),
+    };
+    // An edit is recorded with the version it replaces, on top of the usual send records.
+    const editSecurity = (editOf?: string): StreamSecurity => !editOf ? streamSecurity : { ...streamSecurity, accepted: (userMessageId, assistantId) => {
+      streamSecurity.accepted(userMessageId, assistantId);
+      guard.record(ctx, "message.edit", userMessageId, "allowed", `new version of ${editOf}`);
+    } };
+    // A text message, or (with `voice`) a spoken turn, whose plan fixes its tools and web search so that a session started early can serve it.
+    const buildReply = async (chatId: string, body: ReplyRequest, voice?: { plan: VoicePlan; prepared?: PreparedSession }) => {
+      if (new Set(body.fileIds).size !== body.fileIds.length) throw new AppError(400, "Repeated file IDs are not allowed.");
+      if (body.browser && ctx.delegationId) { guard.record(ctx, "browser.request", chatId, "denied", "acting", true); throw new AppError(403, "The browser isn't available while acting as another user."); }
+      if (body.browser && !browserAvailability().available) throw new AppError(503, INSTALL_BRAVE);
+      store.assertIdle(user.id, chatId);
+      store.contextFiles(user.id, chatId, body.fileIds);
+      const models = await listModels();
+      guard.check(ctx);
+      const model = models.find(m => m.id === body.model);
+      if (!model) throw new AppError(400, "That model is no longer available. Refresh the model list and select another.");
+      const edit = body.editOf ? { editOf: body.editOf, keepFileIds: body.keepFileIds } : undefined;
+      const turn = prepareImageTurn(store, user.id, chatId, body.content, body.fileIds, model, runCopilotReply,
+        (id, outcome, reason) => guard.record(ctx, "image.analysis", id, outcome, reason, true), body.thinking,
+        { ...edit, summaryModel: chooseSummaryModel(models, model), record: (action, id, outcome, reason) => guard.record(ctx, action, id, outcome, reason, true) });
+      const sandbox = sandboxConfig();
+      // Decided on the server for this turn: the owner's own chats by default, never while acting as another user.
+      const web = voice ? voice.plan.web : webSearchStatus(ctx, guard).enabled;
+      // Copilot's image tool follows the web search setting; the account's catalog says whether its image model is available.
+      const imageGeneration = voice ? voice.plan.imageGeneration : web ? await imageAccess() : undefined;
+      guard.check(ctx);
+      // The code runner and (when switched on) the browser tools, with one instruction describing exactly the tools offered.
+      const base: ReplyRunner = input => {
+        if (voice) {
+          voice.plan.bind(input);
+          return turn.runner({ ...input, tools: voice.plan.tools.length ? voice.plan.tools : undefined, toolInstruction: voice.plan.toolInstruction, style: VOICE_STYLE, prepared: voice.prepared });
+        }
+        const browserTools = input.tools ?? [];
+        const tools = [...(sandbox ? [createCodeTool({
+          store, access: ctx, chatId, assistantMessageId: input.assistantMessageId!, signal: input.signal,
+          authorize: () => { guard.check(ctx); }, onProgress: input.onProgress, onActivity: input.onActivity, onAttachments: input.onAttachments,
+          audit: (action, objectId, outcome, reason) => guard.record(ctx, action, objectId, outcome, reason, true),
+        })] : []), ...browserTools];
+        const instruction = [
+          sandbox ? codeToolInstruction(sandbox, Boolean(input.webSearch), input.imageGeneration === "available", browserTools.length > 0) : undefined,
+          browserTools.length ? browserInstruction() : undefined,
+          !sandbox && browserTools.length ? "You have no other tools apart from those described here, no file access and no shell." : undefined,
+        ].filter(Boolean).join("\n");
+        return turn.runner({ ...input, tools: tools.length ? tools : undefined, toolInstruction: instruction || undefined });
+      };
+      const imaging: ReplyRunner = !imageGeneration ? base : input => {
+        let made = 0;
+        return base({
+          ...input, imageGeneration,
+          // A reply started speculatively saves its pictures only once its turn adopts it.
+          onImage: image => later(input, () => {
+            made++;
+            try {
+              guard.check(ctx);
+              // Named after what the user asked for (the model's own prompt to the image tool is a long description).
+              const name = imageFileName(body.content || image.prompt, made, image.edit, image.mimeType);
+              const saved = uploads.storeGenerated(ctx, chatId, input.assistantMessageId!, {
+                name, extension: IMAGE_EXTENSIONS[image.mimeType] ?? "png", bytes: image.bytes, mimeType: image.mimeType, text: "[Generated image]",
+                notes: `${image.edit ? "Edited" : "Made"} with Copilot image generation.`, stage: IMAGE_STAGE,
+              });
+              // Audited without the prompt or pixels: who, which chat's file, and whether it was a new image or an edit.
+              guard.record(ctx, "image.generate", saved.id, "allowed", image.edit ? "edited" : "generated", true);
+              input.onAttachments?.();
+            } catch (error) {
+              guard.record(ctx, "image.generate", chatId, "error", error instanceof AppError ? `http_${error.status}` : "not_saved", true);
+              console.error("[model-chat] A generated image wasn't saved:", error instanceof Error ? error.message : "Unknown");
+            }
+          }),
+          onImageUsage: usage => guard.record(ctx, "image.usage", chatId, "allowed", `${usage.model} · ${usage.credits === null ? "cost not reported" : `${usage.credits} AI credits`}${usage.imageTokens !== null ? ` · ${usage.imageTokens} image tokens` : ""}${usage.outputTokens !== null ? ` · ${usage.outputTokens} output tokens` : ""}`, true),
+        });
+      };
+      // The browser switch: this reply's browser tools open (or reuse) the account's own Brave; downloads during the reply become its files.
+      const browsing: ReplyRunner = !body.browser ? imaging : async input => {
+        const binding: ReplyBinding = { chatId, messageId: input.assistantMessageId!, access: ctx, onAttachments: input.onAttachments };
+        let bound: BrowserSession | undefined;
+        const tools = createBrowserTools({
+          session: async () => {
+            guard.check(ctx);
+            const session = await openBrowser(user.id, user.email, store, browserAudit(guard, ctx), input.signal,
+              () => input.onProgress?.("Waiting to start the browser: this computer is short of memory. It starts by itself as soon as memory frees up; Stop cancels it."));
+            // Sending a message with Browser on hands the browser to the model; taking over during the reply still stops it.
+            if (!bound) session.setControl("model");
+            session.reply = binding; bound = session;
+            return session;
+          },
+          signal: input.signal, onProgress: input.onProgress, onActivity: input.onActivity,
+          audit: (action, outcome, reason) => guard.record(ctx, action, chatId, outcome, reason, true),
+        });
+        try { await imaging({ ...input, tools }); }
+        finally { if (bound?.reply === binding) bound.reply = null; }
+      };
+      const runner: ReplyRunner = !web ? browsing : async input => {
+        let searches = 0;
+        try {
+          await browsing({ ...input, webSearch: true, onWeb: update => { searches = update.searches; input.onWeb?.(update); } });
+        } finally {
+          // Audited without query text: actor, subject, chat and how many searches the reply made.
+          if (searches) guard.record(ctx, "web.search", chatId, "allowed", `${searches} search${searches === 1 ? "" : "es"}`, true);
+        }
+      };
+      // Starts it as the chat's reply: with its own runner, or (voice mode) one adopting the reply started speculatively at the pause.
+      const stream = (run: ReplyRunner = runner, signal: AbortSignal = request.signal) => createChatStream(store, user.id, chatId, body.content, body.model, body.fileIds, turn.prompt, run, signal,
+        editSecurity(edit?.editOf), undefined, { thinking: replyReasoningEffort(model, body.thinking) ?? null, edit, voice: Boolean(voice) });
+      return { prompt: turn.prompt, runner, stream, model };
+    };
+    // Voice mode: a spoken turn's plan (its tools, web search and thinking level), worked out when the user starts speaking so that
+    // its Copilot session can start then. The code runner's tool exists before its reply, so it follows the reply it is bound to.
+    const makeVoicePlan = async (chatId: string, model: ModelInfo, thinking: ThinkingLevel | undefined, wantWeb: boolean): Promise<VoicePlan> => {
+      const web = wantWeb && webSearchStatus(ctx, guard).enabled;
+      const imageGeneration = web ? await imageAccess() : undefined;
+      const sandbox = sandboxConfig();
+      const bound: { input?: ReplyInput } = {};
+      const reply = () => { if (!bound.input) throw new AppError(409, "This voice turn hasn't started."); return bound.input; };
+      const tools = sandbox ? [afterAcceptance(createCodeTool({
+        store, access: ctx, chatId, get assistantMessageId() { return reply().assistantMessageId!; }, get signal() { return reply().signal; },
+        authorize: () => { guard.check(ctx); }, onProgress: stage => bound.input?.onProgress?.(stage), onActivity: () => bound.input?.onActivity?.(),
+        onAttachments: () => bound.input?.onAttachments?.(), audit: (action, objectId, outcome, reason) => guard.record(ctx, action, objectId, outcome, reason, true),
+      }), reply)] : [];
+      return {
+        key: voicePlanKey(chatId, model.id, thinking, wantWeb), web, imageGeneration, tools,
+        toolInstruction: sandbox ? codeToolInstruction(sandbox, web, imageGeneration === "available", false) : undefined,
+        reasoningEffort: replyReasoningEffort(model, thinking), bind: input => { bound.input = input; },
+      };
+    };
+    const prepareVoiceTurn: PrepareVoiceTurn = async (vs, input) => {
+      const chat = store.chat(user.id, input.chatId);
+      if (chat.mode === "code") return;
+      const model = (await listModels()).find(m => m.id === input.model);
+      if (!model) return;
+      // Each prepared session has its own plan, so its tools follow only the reply that takes it.
+      vs.prepare(voicePlanKey(input.chatId, model.id, input.thinking, input.web), async () => {
+        const plan = await makeVoicePlan(input.chatId, model, input.thinking, input.web);
+        return { plan, session: await prepareSession({ model: model.id, tools: plan.tools, toolInstruction: plan.toolInstruction,
+          reasoningEffort: plan.reasoningEffort, webSearch: plan.web, imageGeneration: plan.imageGeneration, style: VOICE_STYLE }) };
+      });
+    };
+    /** What a reply's prompt was built from: the conversation shown and the chat's files. A speculative reply is used only if it hasn't changed. */
+    const historyMark = (chatId: string) => JSON.stringify([
+      store.messages(user.id, chatId).map(message => [message.id, message.status, message.content.length]),
+      store.attachments(user.id, chatId).map(file => [file.id, file.processingStatus, file.messageId ?? null]),
+    ]);
+    /** A summary note sent while the reply was still speculative is saved on the reply once a turn adopts it. */
+    const keepingContextNote = (chatId: string, input: ReplyInput): ReplyInput => ({ ...input, onContext: note => {
+      input.onContext?.(note);
+      if (input.assistantMessageId) store.setContextNote(user.id, chatId, input.assistantMessageId, note);
+    } });
+    const speculateVoiceTurn: SpeculateVoiceTurn = (vs, turn, seq, input) => {
+      const key = voicePlanKey(input.chatId, input.model, input.thinking, input.web);
+      vs.speculate(turn, seq, key, async content => {
+        guard.check(ctx);
+        if (store.chat(user.id, input.chatId).mode === "code") return null;
+        const model = (await listModels()).find(m => m.id === input.model);
+        if (!model) return null;
+        // It takes the session started at the first sound; if it's discarded, the voice session starts another (see refill).
+        const prepared = await vs.takePrepared(key);
+        try {
+          const plan = prepared?.plan ?? await makeVoicePlan(input.chatId, model, input.thinking, input.web);
+          const built = await buildReply(input.chatId, { content, model: model.id, thinking: input.thinking, fileIds: [], browser: false, keepFileIds: [] }, { plan, prepared: prepared?.session });
+          const speculation = new Speculation({ model: model.id, prompt: built.prompt, authorize: () => { guard.check(ctx); } }, built.runner, () => { void prepared?.session.close(); });
+          speculation.mark = historyMark(input.chatId);
+          speculation.prepared = prepared?.session;
+          return speculation;
+        } catch (error) { void prepared?.session.close(); throw error; }
+      });
+    };
+    if (s[0] === "voice") return await handleVoiceApi(request, s, ctx, guard, { prepare: prepareVoiceTurn, speculate: speculateVoiceTurn });
     if (s[0] !== "chats") throw new AppError(404, "Endpoint not found.");
     if (s.length === 1) {
       if (method === "GET") return Response.json({ chats: run("chat.list", user.id, () => store.listChats(user.id)) });
@@ -219,19 +412,6 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
       return Response.json({ chat: store.chat(user.id, chatId), messages, attachments: store.attachments(user.id, chatId),
         ...(chat.mode === "code" ? { codeEvents: store.codeEvents(user.id, chatId), codeLive: hasCodeSession(chatId) } : {}) });
     }
-    const streamSecurity: StreamSecurity = {
-      actorId: ctx.actor.id, sessionId: ctx.sessionId, check: () => { guard.check(ctx); },
-      accepted: (userMessageId, assistantId) => {
-        guard.record(ctx, "message.send", userMessageId, "allowed");
-        guard.record(ctx, "message.begin", assistantId, "allowed");
-      },
-      finished: (messageId, status, lost) => guard.record(ctx, "message.finish", messageId, lost ? "denied" : status === "error" ? "error" : "allowed", lost ? "access_ended" : status),
-    };
-    // An edit is recorded with the version it replaces, on top of the usual send records.
-    const editSecurity = (editOf?: string): StreamSecurity => !editOf ? streamSecurity : { ...streamSecurity, accepted: (userMessageId, assistantId) => {
-      streamSecurity.accepted(userMessageId, assistantId);
-      guard.record(ctx, "message.edit", userMessageId, "allowed", `new version of ${editOf}`);
-    } };
     const editFields = { editOf: z.uuid().optional(), keepFileIds: z.array(z.uuid()).max(100).default([]) };
     if (s.length === 3 && s[2] === "messages" && method === "POST" && chat.mode === "code") return await handleCodeMessage(request, ctx, guard, store, chatId, editSecurity, streamSecurity);
     // Deep research: drafting a plan, then starting it. Both need web search for this account and are refused while acting.
@@ -266,6 +446,7 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
       startResearch({ store, guard }, ctx, chatId, researchId, plan);
       return Response.json({ ok: true });
     }
+    const startReply = async (body: ReplyRequest) => (await buildReply(chatId, body)).stream();
     if (s.length === 3 && s[2] === "messages" && method === "POST") {
       const body = await readJson(request, z.object({
         content: z.string().trim().min(1, "Write a message first.").max(LIMITS.inputCharacters),
@@ -276,95 +457,66 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
         browser: z.boolean().default(false),
         ...editFields,
       }).strict(), MESSAGE_BODY_BYTES);
-      if (new Set(body.fileIds).size !== body.fileIds.length) throw new AppError(400, "Repeated file IDs are not allowed.");
-      if (body.browser && ctx.delegationId) { guard.record(ctx, "browser.request", chatId, "denied", "acting", true); throw new AppError(403, "The browser isn't available while acting as another user."); }
-      if (body.browser && !browserAvailability().available) throw new AppError(503, INSTALL_BRAVE);
+      return await startReply(body);
+    }
+    // A spoken turn from voice mode: transcribe it on this computer, then reply as usual and speak the reply as it is written.
+    if (s.length === 3 && s[2] === "voice" && method === "POST") {
+      if (ctx.delegationId) { guard.record(ctx, "voice.request", chatId, "denied", "acting", true); throw new AppError(403, VOICE_ACTING); }
+      if (chat.mode === "code") throw new AppError(400, "Voice mode works in ordinary chats, not coding chats.");
+      const body = await readJson(request, z.object({
+        session: z.uuid(), turn: z.uuid(), seq: z.number().int().min(0).max(5000),
+        model: z.string().min(1).max(128), thinking: z.enum(THINKING_LEVELS).nullish(), web: z.boolean().default(false),
+        voice: z.string().min(1).max(64), speed: z.number().min(0.7).max(1.4).default(1),
+        // The camera's or screen's current frame, a JPEG (base64), when one is on.
+        frame: z.string().max(VOICE_FRAME_BASE64).optional(), frameSource: z.enum(["camera", "screen"]).default("camera"),
+      }).strict(), VOICE_FRAME_BASE64 + 4096);
+      const vs = voiceSession(body.session, user.id, ctx.sessionId);
       store.assertIdle(user.id, chatId);
-      store.contextFiles(user.id, chatId, body.fileIds);
       const models = await listModels();
-      guard.check(ctx);
       const model = models.find(m => m.id === body.model);
       if (!model) throw new AppError(400, "That model is no longer available. Refresh the model list and select another.");
-      const edit = body.editOf ? { editOf: body.editOf, keepFileIds: body.keepFileIds } : undefined;
-      const turn = prepareImageTurn(store, user.id, chatId, body.content, body.fileIds, model, runCopilotReply,
-        (id, outcome, reason) => guard.record(ctx, "image.analysis", id, outcome, reason, true), body.thinking,
-        { ...edit, summaryModel: chooseSummaryModel(models, model), record: (action, id, outcome, reason) => guard.record(ctx, action, id, outcome, reason, true) });
-      const sandbox = sandboxConfig();
-      // Decided on the server for this turn: the owner's own chats by default, never while acting as another user.
-      const web = webSearchStatus(ctx, guard).enabled;
-      // Copilot's image tool follows the web search setting; the account's catalog says whether its image model is available.
-      const imageGeneration = web ? await imageAccess() : undefined;
-      guard.check(ctx);
-      // The code runner and (when switched on) the browser tools, with one instruction describing exactly the tools offered.
-      const base: ReplyRunner = input => {
-        const browserTools = input.tools ?? [];
-        const tools = [...(sandbox ? [createCodeTool({
-          store, access: ctx, chatId, assistantMessageId: input.assistantMessageId!, signal: input.signal,
-          authorize: () => { guard.check(ctx); }, onProgress: input.onProgress, onActivity: input.onActivity, onAttachments: input.onAttachments,
-          audit: (action, objectId, outcome, reason) => guard.record(ctx, action, objectId, outcome, reason, true),
-        })] : []), ...browserTools];
-        const instruction = [
-          sandbox ? codeToolInstruction(sandbox, Boolean(input.webSearch), input.imageGeneration === "available", browserTools.length > 0) : undefined,
-          browserTools.length ? browserInstruction() : undefined,
-          !sandbox && browserTools.length ? "You have no other tools apart from those described here, no file access and no shell." : undefined,
-        ].filter(Boolean).join("\n");
-        return turn.runner({ ...input, tools: tools.length ? tools : undefined, toolInstruction: instruction || undefined });
-      };
-      const imaging: ReplyRunner = !imageGeneration ? base : input => {
-        let made = 0;
-        return base({
-          ...input, imageGeneration,
-          onImage: image => {
-            made++;
+      const thinking = body.thinking ?? undefined;
+      return voiceTurn({
+        signal: AbortSignal.any([request.signal, vs.turnSignal(body.turn)]), voice: body.voice, speed: body.speed,
+        transcript: signal => vs.transcript(body.turn, body.seq, signal).finally(() => vs.dropTurn(body.turn)),
+        frame: async send => {
+          if (!body.frame) return [];
+          if (!(model.capabilities.supports.vision && model.capabilities.limits.vision)) {
+            send({ type: "notice", text: `${model.name} can't see images, so the ${body.frameSource} wasn't sent. Choose a model that understands images to use it.` });
+            return [];
+          }
+          const bytes = Buffer.from(body.frame, "base64");
+          if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes[2] !== 0xff) throw new AppError(400, "The camera frame isn't a JPEG image.");
+          const { default: sharp } = await import("sharp");
+          const analysis = await sharp(bytes, { limitInputPixels: 40_000_000, failOn: "error" }).timeout({ seconds: 10 }).rotate()
+            .resize(2048, 2048, { fit: "inside", withoutEnlargement: true }).flatten({ background: "white" }).jpeg({ quality: 85 }).toBuffer();
+          const stamp = new Date().toISOString().replace(/T/, " ").replace(/:/g, "-").slice(0, 19);
+          const id = uploads.storeVoiceFrame(ctx, chatId, `${body.frameSource === "screen" ? "Screen" : "Camera"} ${stamp}.jpg`, bytes, analysis,
+            `${body.frameSource === "screen" ? "Shared screen" : "Camera"} picture taken during a voice-mode turn.`);
+          guard.record(ctx, "voice.frame", id, "allowed", body.frameSource, true);
+          return [id];
+        },
+        reply: async (content, fileIds) => {
+          const key = voicePlanKey(chatId, model.id, thinking, body.web);
+          const speculation = await vs.takeSpeculation(body.turn, body.seq, key, content);
+          if (speculation && !body.frame && !fileIds.length && speculation.mark === historyMark(chatId)) {
             try {
               guard.check(ctx);
-              // Named after what the user asked for (the model's own prompt to the image tool is a long description).
-              const name = imageFileName(body.content || image.prompt, made, image.edit, image.mimeType);
-              const saved = uploads.storeGenerated(ctx, chatId, input.assistantMessageId!, {
-                name, extension: IMAGE_EXTENSIONS[image.mimeType] ?? "png", bytes: image.bytes, mimeType: image.mimeType, text: "[Generated image]",
-                notes: `${image.edit ? "Edited" : "Made"} with Copilot image generation.`, stage: IMAGE_STAGE,
-              });
-              // Audited without the prompt or pixels: who, which chat's file, and whether it was a new image or an edit.
-              guard.record(ctx, "image.generate", saved.id, "allowed", image.edit ? "edited" : "generated", true);
-              input.onAttachments?.();
-            } catch (error) {
-              guard.record(ctx, "image.generate", chatId, "error", error instanceof AppError ? `http_${error.status}` : "not_saved", true);
-              console.error("[model-chat] A generated image wasn't saved:", error instanceof Error ? error.message : "Unknown");
-            }
-          },
-          onImageUsage: usage => guard.record(ctx, "image.usage", chatId, "allowed", `${usage.model} · ${usage.credits === null ? "cost not reported" : `${usage.credits} AI credits`}${usage.imageTokens !== null ? ` · ${usage.imageTokens} image tokens` : ""}${usage.outputTokens !== null ? ` · ${usage.outputTokens} output tokens` : ""}`, true),
-        });
-      };
-      // The browser switch: this reply's browser tools open (or reuse) the account's own Brave; downloads during the reply become its files.
-      const browsing: ReplyRunner = !body.browser ? imaging : async input => {
-        const binding: ReplyBinding = { chatId, messageId: input.assistantMessageId!, access: ctx, onAttachments: input.onAttachments };
-        let bound: BrowserSession | undefined;
-        const tools = createBrowserTools({
-          session: async () => {
-            guard.check(ctx);
-            const session = await openBrowser(user.id, user.email, store, browserAudit(guard, ctx), input.signal,
-              () => input.onProgress?.("Waiting to start the browser: this computer is short of memory. It starts by itself as soon as memory frees up; Stop cancels it."));
-            // Sending a message with Browser on hands the browser to the model; taking over during the reply still stops it.
-            if (!bound) session.setControl("model");
-            session.reply = binding; bound = session;
-            return session;
-          },
-          signal: input.signal, onProgress: input.onProgress, onActivity: input.onActivity,
-          audit: (action, outcome, reason) => guard.record(ctx, action, chatId, outcome, reason, true),
-        });
-        try { await imaging({ ...input, tools }); }
-        finally { if (bound?.reply === binding) bound.reply = null; }
-      };
-      const runner: ReplyRunner = !web ? browsing : async input => {
-        let searches = 0;
-        try {
-          await browsing({ ...input, webSearch: true, onWeb: update => { searches = update.searches; input.onWeb?.(update); } });
-        } finally {
-          // Audited without query text: actor, subject, chat and how many searches the reply made.
-          if (searches) guard.record(ctx, "web.search", chatId, "allowed", `${searches} search${searches === 1 ? "" : "es"}`, true);
-        }
-      };
-      return createChatStream(store, user.id, chatId, body.content, body.model, body.fileIds, turn.prompt, runner, request.signal, editSecurity(edit?.editOf), undefined, { thinking: replyReasoningEffort(model, body.thinking) ?? null, edit });
+              store.assertIdle(user.id, chatId);
+              // The reply started at the pause becomes this turn's reply: what it held so far first, then the rest as it arrives.
+              const response = createChatStream(store, user.id, chatId, content, model.id, [], content, input => speculation.adopt(keepingContextNote(chatId, input)),
+                request.signal, streamSecurity, undefined, { thinking: replyReasoningEffort(model, thinking) ?? null, voice: true });
+              return { response, prewarmed: () => Boolean(speculation.prepared?.claimed()), release: () => undefined, speculative: true, speculations: vs.speculations(body.turn) };
+            } catch (error) { speculation.discard(); throw error; }
+          }
+          speculation?.discard();
+          const prepared = await vs.takePrepared(key);
+          const plan = prepared?.plan ?? await makeVoicePlan(chatId, model, thinking, body.web);
+          const response = (await buildReply(chatId, { content, model: model.id, thinking, fileIds, browser: false, keepFileIds: [] }, { plan, prepared: prepared?.session })).stream();
+          return { response, prewarmed: () => Boolean(prepared?.session.claimed()), release: () => { void prepared?.session.close(); }, speculations: vs.speculations(body.turn) };
+        },
+        audit: (outcome, reason) => guard.record(ctx, "voice.turn", chatId, outcome, reason, true),
+      });
     }
     if (s.length === 3 && s[2] === "files" && method === "POST") {
       const release = transferSlot(user.id);
