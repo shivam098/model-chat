@@ -301,18 +301,26 @@ export class UploadStore {
 
 export function fileTextPage(db: Database.Database, fileId: string, cursor = 0) {
   const count = (db.prepare("SELECT count(*) count FROM app_text_chunk WHERE fileId=?").get(fileId) as { count: number }).count;
-  if (!count) {
-    const row = db.prepare("SELECT text FROM app_file WHERE id=?").get(fileId) as { text: string } | undefined;
-    return { text: row?.text || "", nextCursor: null, chunkCount: 0 };
-  }
+  const row = db.prepare("SELECT text FROM app_file WHERE id=?").get(fileId) as { text: string } | undefined;
+  if (!count) return { text: row?.text || "", nextCursor: null, chunkCount: 0 };
   const rows = db.prepare("SELECT position,content FROM app_text_chunk WHERE fileId=? AND position>=? ORDER BY position LIMIT 8").all(fileId, cursor) as { position: number; content: string }[];
   const next = (rows.at(-1)?.position ?? cursor - 1) + 1;
-  return { text: rows.map(row => row.content).join(""), nextCursor: next < count ? next : null, chunkCount: count };
+  // A ZIP's contents list (kept in `text`) heads its first page.
+  const lead = !cursor && row?.text ? `${row.text}\n\n` : "";
+  return { text: lead + rows.map(item => item.content).join(""), nextCursor: next < count ? next : null, chunkCount: count };
 }
 
-export function fileContextExcerpt(db: Database.Database, fileId: string, query: string, budget: number): string {
+export function fileContextExcerpt(db: Database.Database, fileId: string, query: string, budget: number, chunksOnly = false): string {
   const meta = db.prepare("SELECT characters,text FROM app_file WHERE id=?").get(fileId) as { characters: number; text: string };
   const count = (db.prepare("SELECT count(*) count FROM app_text_chunk WHERE fileId=?").get(fileId) as { count: number }).count;
+  // A ZIP keeps its contents list in `text` and its files' text in chunks: the list always comes first, within a quarter of the budget.
+  if (count && meta.text && !chunksOnly) {
+    let lead = meta.text;
+    const share = Math.floor(budget / 4);
+    while (lead.length > 200 && Buffer.byteLength(JSON.stringify(lead), "utf8") > share) lead = `${lead.slice(0, Math.floor(lead.length * 0.8))}\n… (contents list shortened)`;
+    const rest = fileContextExcerpt(db, fileId, query, budget - Buffer.byteLength(JSON.stringify(lead + "\n\n"), "utf8"), true);
+    return `${lead}\n\n${rest}`;
+  }
   const label = `[Selected excerpts from ${meta.characters} processed characters. This is not the entire file; do not claim complete coverage.]\n`;
   const fits = (text: string) => Buffer.byteLength(JSON.stringify(text), "utf8") <= budget;
   const excerpt = (text: string) => {

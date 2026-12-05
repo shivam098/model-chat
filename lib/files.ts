@@ -1,7 +1,7 @@
 import { Worker } from "node:worker_threads";
 import path from "node:path";
 import { AppError } from "./errors";
-import { LIMITS, isMediaExtension } from "./contracts";
+import { DOCUMENT_EXTENSIONS, LIMITS, isMediaExtension } from "./contracts";
 
 export function validateFileName(name: string) {
   if (!name || name.length > 160 || /[\\/:*?"<>|\u0000-\u001f\u007f]/.test(name) || name.endsWith(".") || name.endsWith(" ")) {
@@ -9,8 +9,8 @@ export function validateFileName(name: string) {
   }
   const extension = name.split(".").at(-1)?.toLowerCase() || "";
   if (isMediaExtension(extension)) return extension;
-  if (!["txt", "md", "csv", "json", "log", "yaml", "yml", "xml", "pdf", "docx", "xlsx", "png", "jpg", "jpeg", "webp", "gif"].includes(extension)) {
-    throw new AppError(415, "Use a supported document, UTF-8 text file, or PNG/JPEG/WebP/static GIF image. Executables and arbitrary archives are not supported.");
+  if (!DOCUMENT_EXTENSIONS.includes(extension)) {
+    throw new AppError(415, "Use a supported document, UTF-8 text file, web page (HTML), ZIP archive, or PNG/JPEG/WebP/static GIF image. Executables and other archive formats are not supported.");
   }
   return extension;
 }

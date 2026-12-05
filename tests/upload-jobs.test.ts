@@ -16,6 +16,8 @@ import { AccessService } from "../lib/access";
 import { UploadStore, fileContextExcerpt, fileTextPage } from "../lib/upload-store";
 import { FileJobQueue } from "../lib/file-jobs";
 import { buildPrompt } from "../lib/context";
+import { ZIP_LIMITS } from "../lib/zip-upload";
+import { docx, pdf, xlsx } from "./fixtures";
 
 function fixture() {
   const db = new Database(":memory:");
@@ -326,4 +328,128 @@ test("image-tool pictures are read from the tool result, named from the prompt, 
     const tiny = { capabilities: { supports: { vision: true }, limits: { vision: { max_prompt_images: 5, max_prompt_image_size: 10, supported_media_types: ["image/jpeg"] } } } } as never;
     assert.deepEqual(await previousImages(store, "alice", chat.id, turn.assistant.id, tiny, 2), [], "An image that can't fit the model's limits is left out, not sent oversized");
   } finally { db.close(); }
+});
+
+/** Uploads `bytes` as `name` and waits for its processing to finish. */
+async function processed(uploads: UploadStore, own: ReturnType<typeof fixture>["own"], chatId: string, name: string, bytes: Buffer) {
+  const id = uploads.create(own, chatId, name, name.split(".").at(-1)!, bytes.length);
+  uploads.append(id, 0, bytes); uploads.enqueue(id);
+  for (let count = 0; count < 600 && ["queued", "processing"].includes(uploads.job(id)!.status); count++) await delay(50);
+  return id;
+}
+const wholeText = (db: Database.Database, id: string) => {
+  let full = "", cursor: number | null = 0;
+  do { const page = fileTextPage(db, id, cursor); full += page.text; cursor = page.nextCursor; } while (cursor !== null);
+  return full;
+};
+const page = `<!doctype html><html><head><title>Saved &amp; offline</title><script>stealCookies("ZIPSCRIPT_SECRET")</script><style>.x{}</style></head>
+<body><nav><a href="/menu">Menu</a></nav><main><h1>Field notes</h1><p>The HTML_BODY_5521 paragraph, with <a href="https://example.org/paper.pdf">the paper</a>
+and <a href="chapter2.html">chapter two</a> and <a href="javascript:void(0)">nothing</a>.</p><!-- COMMENT_HIDDEN --></main></body></html>`;
+
+test("HTML uploads: readable text, title and links; scripts, styles, comments and navigation are dropped; legacy encodings decode", { timeout: 45_000 }, async () => {
+  const { db, store, uploads, own, chat } = fixture();
+  const queue = new FileJobQueue(store);
+  try {
+    queue.start();
+    const id = await processed(uploads, own, chat.id, "notes.html", Buffer.from(page));
+    assert.equal(uploads.job(id)?.status, "ready", uploads.job(id)?.error ?? "");
+    const text = wholeText(db, id);
+    assert.match(text, /^Title: Saved & offline/);
+    assert.match(text, /HTML_BODY_5521/);
+    assert.match(text, /Links \(2\):\n- the paper: https:\/\/example\.org\/paper\.pdf\n- chapter two: chapter2\.html/);
+    for (const hidden of ["ZIPSCRIPT_SECRET", "COMMENT_HIDDEN", "Menu", "javascript"]) assert.equal(text.includes(hidden), false, hidden);
+    assert.match(store.attachments("alice", chat.id).find(file => file.id === id)!.notes, /Scripts aren't run/);
+    // Windows-1252 bytes without a declared charset, as old saved pages often are.
+    const legacy = await processed(uploads, own, chat.id, "old.htm", Buffer.concat([Buffer.from("<p>Caf"), Buffer.from([0xe9]), Buffer.from(" au lait</p>")]));
+    assert.match(wholeText(db, legacy), /Café au lait/);
+  } finally { await queue.stop(); db.close(); }
+});
+
+test("ZIP uploads: each supported file inside is read as if uploaded separately; unsafe, linked, nested and program entries aren't, and the list says why", { timeout: 90_000 }, async () => {
+  const { db, store, uploads, own, chat } = fixture();
+  const queue = new FileJobQueue(store);
+  try {
+    const zip = new JSZip();
+    zip.file("docs/notes.md", "# Notes\nZIP_NOTES_7731 markdown.");
+    zip.file("site/page.html", page);
+    zip.file("report.pdf", pdf("ZIP PDF 4412"));
+    zip.file("letter.docx", await docx("ZIP DOCX 9921"));
+    zip.file("sheet.xlsx", await xlsx());
+    zip.file("pics/blue.png", await sharp({ create: { width: 30, height: 20, channels: 3, background: "blue" } }).png().toBuffer());
+    zip.file("pics/red.jpg", await sharp({ create: { width: 20, height: 30, channels: 3, background: "red" } }).jpeg().toBuffer());
+    const inner = new JSZip(); inner.file("deep.txt", "INNER_NOT_READ");
+    zip.file("inner.zip", await inner.generateAsync({ type: "nodebuffer" }));
+    zip.file("bin/tool.exe", "MZ fake program");
+    zip.file("../escape.txt", "ESCAPE_NOT_READ");
+    zip.file("link-to-secret", "/etc/passwd", { unixPermissions: 0o120777 });
+    zip.file("__MACOSX/._notes.md", "resource fork");
+    zip.file("empty.txt", "");
+    zip.file("binary.txt", Buffer.from([0, 1, 2, 3, 4, 5]));
+    zip.file("model.weights", "unsupported type");
+    const bytes = await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE", platform: "UNIX" });
+    const processing = path.resolve(process.env.MODEL_CHAT_DATA_DIR || ".local", "processing");
+    const jobFolders = () => existsSync(processing) ? readdirSync(processing).filter(name => name.startsWith("job-")) : [];
+    const before = jobFolders();
+    queue.start();
+    const id = await processed(uploads, own, chat.id, "bundle.zip", bytes);
+    assert.equal(uploads.job(id)?.status, "ready", uploads.job(id)?.error ?? "");
+    const file = store.attachments("alice", chat.id).find(item => item.id === id)!;
+    assert.equal(file.mimeType, "application/zip");
+    assert.match(file.notes, /^ZIP archive: 7 of 15 files read \(including 2 images\), each as if uploaded separately\. 8 not read/);
+    const text = wholeText(db, id);
+    assert.match(text, /^ZIP archive with 15 files: 7 read, 8 not read\./);
+    for (const [name, why] of [["bin/tool.exe", "a program or script"], ["inner.zip", "an archive inside the archive"], ["../escape.txt", "unsafe path"],
+      ["link-to-secret", "a link"], ["__MACOSX/._notes.md", "system file"], ["empty.txt", "empty"], ["binary.txt", "binary control data"], ["model.weights", "doesn't read"]]) {
+      assert.match(text, new RegExp(`- ${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\([^)]*\\): [^\\n]*${why}`), name);
+    }
+    for (const found of ["ZIP_NOTES_7731", "ZIP PDF 4412", "ZIP DOCX 9921", "A1=Revenue", "HTML_BODY_5521", "===== site/page.html =====", "===== pics/blue.png ====="]) assert.ok(text.includes(found), found);
+    for (const hidden of ["INNER_NOT_READ", "ESCAPE_NOT_READ", "ZIPSCRIPT_SECRET", "/etc/passwd"]) assert.equal(text.includes(hidden), false, hidden);
+    // Images inside become images for vision models, named after their place in the archive.
+    const images = store.contextImages("alice", chat.id, [id]);
+    assert.deepEqual(images.map(image => [image.name, image.mimeType]), [["bundle.zip › pics/blue.png", "image/jpeg"], ["bundle.zip › pics/red.jpg", "image/jpeg"]]);
+    assert.deepEqual(store.imageSources("alice", chat.id, [id]).map(source => source.name), ["bundle.zip › pics/blue.png", "bundle.zip › pics/red.jpg"]);
+    // The model's excerpt always starts with the contents list.
+    const excerpt = fileContextExcerpt(db, id, "ZIP DOCX 9921", 6000);
+    assert.match(excerpt, /^ZIP archive with 15 files/); assert.match(excerpt, /ZIP DOCX 9921/);
+    assert.ok(Buffer.byteLength(JSON.stringify(excerpt)) <= 6000);
+    // One original, the ZIP itself; nothing expanded is left behind.
+    assert.deepEqual(Buffer.concat([...uploads.rawChunks(id)]), bytes);
+    assert.equal((db.prepare("SELECT count(*) n FROM app_file WHERE chatId=?").get(chat.id) as { n: number }).n, 1);
+    // The job's folder is removed just after it is marked ready.
+    for (let count = 0; count < 100 && jobFolders().some(name => !before.includes(name)); count++) await delay(50);
+    assert.deepEqual(jobFolders().filter(name => !before.includes(name)), []);
+  } finally { await queue.stop(); db.close(); }
+});
+
+test("ZIP uploads: entries larger than they claim, too much expanded data and damaged archives stop safely", { timeout: 45_000 }, async () => {
+  const { db, store, uploads, own, chat } = fixture();
+  const queue = new FileJobQueue(store);
+  const limit = ZIP_LIMITS.bytes;
+  try {
+    queue.start();
+    // An entry whose data expands past its declared size (a ZIP bomb's trick) is stopped at the declared size.
+    const liar = new JSZip(); liar.file("big.txt", "A".repeat(100_000)); liar.file("small.txt", "SMALL_OK");
+    const lying = await liar.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
+    for (const [signature, offset] of [[0x02014b50, 24], [0x04034b50, 22]]) {
+      const at = lying.indexOf(Buffer.from(new Uint32Array([signature]).buffer));
+      lying.writeUInt32LE(10, at + offset);
+    }
+    const lied = await processed(uploads, own, chat.id, "liar.zip", lying);
+    assert.equal(uploads.job(lied)?.status, "ready", uploads.job(lied)?.error ?? "");
+    const lieText = wholeText(db, lied);
+    assert.match(lieText, /Not read:\n- big\.txt \(1 KB\): /);
+    assert.match(lieText, /SMALL_OK/);
+    // More expanded data than the per-ZIP limit: what fits is read, the rest is listed as over the limit.
+    ZIP_LIMITS.bytes = 150;
+    const two = new JSZip(); two.file("one.txt", "FIRST ".repeat(20)); two.file("two.txt", "SECOND ".repeat(20));
+    const capped = await processed(uploads, own, chat.id, "capped.zip", await two.generateAsync({ type: "nodebuffer" }));
+    ZIP_LIMITS.bytes = limit;
+    const capText = wholeText(db, capped);
+    assert.match(capText, /FIRST/); assert.doesNotMatch(capText, /SECOND SECOND/);
+    assert.match(capText, /- two\.txt \(1 KB\): over the limit of 1 KB expanded per ZIP/);
+    // Not a ZIP at all.
+    const broken = await processed(uploads, own, chat.id, "broken.zip", Buffer.from("PK\u0003\u0004 not really a zip"));
+    assert.equal(uploads.job(broken)?.status, "failed");
+    assert.match(uploads.job(broken)?.error ?? "", /isn't a valid ZIP archive/);
+  } finally { ZIP_LIMITS.bytes = limit; await queue.stop(); db.close(); }
 });

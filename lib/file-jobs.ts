@@ -11,8 +11,16 @@ import { processMediaFile, type MediaFrame } from "./media";
 import type { Store } from "./store";
 import { UploadStore, type FileJob } from "./upload-store";
 import { requireDiskCapacity } from "./upload-io";
+import { readZip } from "./zip-upload";
 
-interface ProcessedFile { textPath: string; notes: string; mimeType: string; frames?: MediaFrame[]; image?: Buffer }
+interface ProcessedFile { textPath: string; notes: string; mimeType: string; frames?: (MediaFrame & { label?: string })[]; image?: Buffer; listing?: string }
+/** Recordings are transcribed one at a time, whether uploaded on their own or inside a ZIP. */
+let mediaTail: Promise<unknown> = Promise.resolve();
+function oneRecordingAtATime<T>(work: () => Promise<T>): Promise<T> {
+  const run = mediaTail.then(work, work);
+  mediaTail = run.catch(() => undefined);
+  return run;
+}
 async function documentFile(input: string, output: string, extension: string, signal: AbortSignal, check: () => void, progress: (stage: string, fraction: number) => void): Promise<ProcessedFile> {
   if (["txt", "md", "csv", "json", "log", "yaml", "yml", "xml"].includes(extension)) {
     const size = (await stat(input)).size;
@@ -103,6 +111,14 @@ export class FileJobQueue {
       }
     } finally { this.polling = false; }
   }
+  /** A ZIP: each supported file inside is read as a separate upload would be (see lib/zip-upload.ts). */
+  private async zip(input: string, directory: string, signal: AbortSignal, check: () => void, progress: (stage: string, fraction: number) => void): Promise<ProcessedFile> {
+    const result = await readZip(input, directory, signal, check, (stage, fraction) => progress(stage, 0.05 + fraction * 0.85), {
+      document: (file, output, extension, step) => documentFile(file, output, extension, signal, check, (stage, fraction) => step(stage, fraction / 0.8)),
+      media: (extension, file, folder, step) => oneRecordingAtATime(() => processMediaFile(extension, file, folder, signal, check, value => step(value.stage, value.fraction))),
+    });
+    return { textPath: result.textPath, notes: result.notes, mimeType: "application/zip", frames: result.frames, listing: result.listing };
+  }
   private async process(job: FileJob, signal: AbortSignal) {
     const root = path.join(dataDirectory, "processing");
     let directory: string | undefined;
@@ -128,9 +144,12 @@ export class FileJobQueue {
         }
       } finally { await file.close(); }
       const output = path.join(directory, "text.txt");
+      const work = directory;
       const processed: ProcessedFile = isMediaExtension(job.extension)
-        ? await processMediaFile(job.extension, input, directory, signal, check, value => progress(value.stage, value.fraction))
-        : await documentFile(input, output, job.extension, signal, check, progress);
+        ? await oneRecordingAtATime(() => processMediaFile(job.extension, input, work, signal, check, value => progress(value.stage, value.fraction)))
+        : job.extension === "zip"
+          ? await this.zip(input, work, signal, check, progress)
+          : await documentFile(input, output, job.extension, signal, check, progress);
       check();
       const textSize = (await stat(processed.textPath)).size;
       const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -156,10 +175,11 @@ export class FileJobQueue {
       this.store.db.transaction(() => {
         check();
         for (const [index, frame] of (processed.frames || []).entries()) {
-          this.store.db.prepare("INSERT INTO app_media_frame VALUES (?,?,?,?,?,?)").run(randomUUID(), job.fileId, index, frame.seconds, frame.mimeType, frame.bytes);
+          this.store.db.prepare("INSERT INTO app_media_frame(id,fileId,position,seconds,mimeType,bytes,label) VALUES (?,?,?,?,?,?,?)")
+            .run(randomUUID(), job.fileId, index, frame.seconds, frame.mimeType, frame.bytes, frame.label ?? null);
         }
         if (processed.image) this.store.db.prepare("INSERT INTO app_analysis_image VALUES (?,?,?)").run(job.fileId, "image/jpeg", processed.image);
-        this.store.db.prepare("UPDATE app_file SET text='',characters=?,notes=?,mimeType=? WHERE id=?").run(characters, processed.notes, processed.mimeType, job.fileId);
+        this.store.db.prepare("UPDATE app_file SET text=?,characters=?,notes=?,mimeType=? WHERE id=?").run(processed.listing ?? "", characters, processed.notes, processed.mimeType, job.fileId);
         this.store.db.prepare("UPDATE app_file_job SET status='ready',stage='Ready',progress=1,error=NULL,lease=NULL,updatedAt=? WHERE fileId=?").run(Date.now(), job.fileId);
         this.uploads.audit(job, "allowed", "ready");
       })();

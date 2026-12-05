@@ -135,6 +135,22 @@ test("runs use only this chat's selected files and save validated outputs to the
   } finally { db.close(); }
 });
 
+test("a ZIP upload goes to the code runner as the original archive", async () => {
+  const { db, store, access } = fixture();
+  try {
+    const chat = store.createChat("alice");
+    const zip = Buffer.from("504b0304140000000000", "hex");
+    const bundle = store.addFile("alice", chat.id, "bundle.zip", zip, "ZIP archive with 1 file", "", "application/zip");
+    const turn = store.beginTurn("alice", chat.id, "Unpack it", "m", [bundle.id]);
+    const inputs: { name: string; bytes: Buffer }[] = [];
+    const run: typeof runSandbox = async (_code, given) => { for (const input of given) inputs.push({ name: input.name, bytes: Buffer.concat([...input.chunks()]) }); return result([]); };
+    const tool = createCodeTool({ store, access: access.resolve("alice", "alice-session"), chatId: chat.id, assistantMessageId: turn.assistant.id,
+      signal: new AbortController().signal, authorize: () => {}, config, run });
+    const output = JSON.parse(await invoke(tool, { code: "import zipfile", input_files: ["bundle.zip"] }) as string);
+    assert.deepEqual(output.inputFiles, [{ file: "bundle.zip", id: bundle.id, path: "/work/input/bundle.zip" }]);
+    assert.deepEqual(inputs, [{ name: "bundle.zip", bytes: zip }]);
+  } finally { db.close(); }
+});
 test("revoked access or cancellation discards outputs, and the superuser actor stays separate from the owner", async () => {
   const { db, store, access } = fixture();
   try {

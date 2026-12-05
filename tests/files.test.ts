@@ -21,7 +21,8 @@ test("content validation rejects renamed binary, invalid UTF-8, JSON, wrong file
     ["bad.json", Buffer.from("{")], ["fake.pdf", Buffer.from("not a PDF")],
     ["fake.docx", Buffer.from("not a ZIP")], ["scan.pdf", pdf("")],
   ] as const) await assert.rejects(() => extractFile(name, bytes));
-  for (const name of ["../secret.txt", "secret.exe", "photo.svg", "hello.txt:evil", "empty", "archive.zip"]) assert.throws(() => validateFileName(name));
+  for (const name of ["../secret.txt", "secret.exe", "photo.svg", "hello.txt:evil", "empty", "archive.7z", "backup.tar"]) assert.throws(() => validateFileName(name));
+  for (const name of ["bundle.zip", "page.html", "old.htm"]) assert.doesNotThrow(() => validateFileName(name));
 });
 test("exact file and extracted-text limits reject overflow", async () => {
   assert.equal((await extractFile("exact.txt", Buffer.from("x".repeat(30_000)))).text.length, 30_000);

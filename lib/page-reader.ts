@@ -5,6 +5,7 @@ import https from "node:https";
 import os from "node:os";
 import zlib from "node:zlib";
 import type { Readable } from "node:stream";
+import { decodeEntities, htmlToText } from "./html-text.mjs";
 
 /**
  * Reads public web pages for deep research from this computer. The one boundary is the address check: every host is resolved and
@@ -153,37 +154,7 @@ async function fetchOnce(url: URL, options: Required<Pick<ReaderOptions, "resolv
   });
 }
 
-const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'", nbsp: " ", ndash: "–", mdash: "—", hellip: "…", rsquo: "’", lsquo: "‘", rdquo: "”", ldquo: "“", copy: "©", reg: "®", trade: "™", euro: "€", pound: "£", middot: "·", bull: "•", times: "×" };
-export function decodeEntities(text: string) {
-  return text.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (match, code: string) => {
-    if (code[0] === "#") {
-      const value = code[1] === "x" || code[1] === "X" ? parseInt(code.slice(2), 16) : parseInt(code.slice(1), 10);
-      return Number.isFinite(value) && value > 0 && value < 0x110000 ? String.fromCodePoint(value) : " ";
-    }
-    return ENTITIES[code.toLowerCase()] ?? match;
-  });
-}
-/** Readable text of an HTML page: scripts, styles, navigation and forms are dropped; nothing is executed. */
-export function htmlToText(html: string): { title: string; text: string } {
-  const source = html.slice(0, 3 * 1024 * 1024);
-  const title = decodeEntities((/<title[^>]*>([\s\S]*?)<\/title>/i.exec(source)?.[1] || "").replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").trim().slice(0, 300);
-  let body = source.replace(/<!--[\s\S]*?-->/g, " ")
-    .replace(/<(script|style|noscript|template|svg|math|iframe|object|embed|canvas|head|nav|footer|aside|form|button|select|dialog)\b[\s\S]*?<\/\1\s*>/gi, " ")
-    .replace(/<(script|style|link|meta|input|img|source|track|area|base)\b[^>]*>/gi, " ");
-  // Prefer the page's main content when it marks one and it has real text.
-  const blocks = [...body.matchAll(/<(main|article)\b[^>]*>([\s\S]*?)<\/\1\s*>/gi)].map(match => match[2]);
-  const main = blocks.sort((a, b) => b.length - a.length)[0];
-  if (main && main.replace(/<[^>]+>/g, "").trim().length > 600) body = main;
-  const text = decodeEntities(body
-    .replace(/<h([1-4])\b[^>]*>/gi, (_, level: string) => `\n\n${"#".repeat(Number(level) + 1)} `)
-    .replace(/<li\b[^>]*>/gi, "\n- ")
-    .replace(/<(td|th)\b[^>]*>/gi, " | ")
-    .replace(/<\/?(p|div|section|header|ul|ol|h[1-6]|tr|table|thead|tbody|blockquote|pre|br|hr|dd|dt|dl|figcaption|figure|summary|details)\b[^>]*>/gi, "\n")
-    .replace(/<[^>]+>/g, " "))
-    .split("\n").map(line => line.replace(/[ \t\u00a0]+/g, " ").trim()).filter((line, index, lines) => line || lines[index - 1])
-    .join("\n").replace(/\n{3,}/g, "\n\n").trim();
-  return { title, text };
-}
+export { decodeEntities, htmlToText };
 function charsetOf(contentType: string, head: Buffer) {
   const declared = /charset=["']?([\w-]+)/i.exec(contentType)?.[1] || /<meta[^>]+charset=["']?([\w-]+)/i.exec(head.subarray(0, 4096).toString("latin1"))?.[1];
   try { return new TextDecoder(declared || "utf-8"); } catch { return new TextDecoder("utf-8"); }

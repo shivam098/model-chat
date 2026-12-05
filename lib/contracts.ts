@@ -19,7 +19,9 @@ export const LIMITS = {
 export const MESSAGE_BODY_BYTES = LIMITS.inputCharacters * 6 + 64 * 1024;
 export const MEDIA_EXTENSIONS = ["mp3", "wav", "m4a", "aac", "flac", "ogg", "opus", "mp4", "mov", "webm", "mkv", "avi"];
 export function isMediaExtension(extension: string) { return MEDIA_EXTENSIONS.includes(extension.toLowerCase()); }
-export const FILE_ACCEPT = ".txt,.md,.csv,.json,.log,.yaml,.yml,.xml,.pdf,.docx,.xlsx,.png,.jpg,.jpeg,.webp,.gif,.mp3,.wav,.m4a,.aac,.flac,.ogg,.opus,.mp4,.mov,.webm,.mkv,.avi";
+/** Uploads other than recordings: documents, text, web pages, ZIP archives and images. */
+export const DOCUMENT_EXTENSIONS = ["txt", "md", "csv", "json", "log", "yaml", "yml", "xml", "html", "htm", "pdf", "docx", "xlsx", "zip", "png", "jpg", "jpeg", "webp", "gif"];
+export const FILE_ACCEPT = [...DOCUMENT_EXTENSIONS, ...MEDIA_EXTENSIONS].map(extension => `.${extension}`).join(",");
 export interface NativeImage { type: "blob"; data: string; mimeType: string; displayName: string }
 export interface ImageSource { id: string; fileId: string; name: string; mimeType: string; size: number }
 export interface ImageAnalysis { fileId: string; imageId: string; model: string; content: string; createdAt: number }

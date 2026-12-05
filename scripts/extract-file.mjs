@@ -2,6 +2,7 @@ import { parentPort, workerData } from "node:worker_threads";
 import yauzl from "yauzl";
 import { open, readFile, stat, writeFile } from "node:fs/promises";
 import { freemem } from "node:os";
+import { htmlToText } from "../lib/html-text.mjs";
 
 const maximumText = 30_000;
 // Shown to the user as written; any other image-decoder error is replaced by a plain message.
@@ -133,6 +134,25 @@ async function checkArchive(buffer, expected) {
     });
   });
 }
+/** The bytes' character set: a byte-order mark, then a <meta charset>, then UTF-8, falling back to Windows-1252 as browsers do. */
+function decodeHtml(bytes) {
+  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) return new TextDecoder("utf-8").decode(bytes);
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder("utf-16le").decode(bytes);
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) return new TextDecoder("utf-16be").decode(bytes);
+  const declared = /<meta[^>]+charset\s*=\s*["']?([\w-]+)/i.exec(bytes.subarray(0, 4096).toString("latin1"))?.[1];
+  if (declared && !/^utf-?8$/i.test(declared)) { try { return new TextDecoder(declared).decode(bytes); } catch { /* Unknown label: try UTF-8. */ } }
+  try { return new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { return new TextDecoder("windows-1252").decode(bytes); }
+}
+/** A saved web page: its readable text and links, as the page reader extracts them. Nothing is run or displayed. */
+function htmlFile(bytes) {
+  const html = decodeHtml(bytes);
+  if (/[\u0000-\u0008\u000e-\u001f]/.test(html.slice(0, 4096)) || html.startsWith("MZ")) throw new Error("The file contains binary data, not an HTML page.");
+  const page = htmlToText(html, { maxCharacters: 32 * 1024 * 1024, maxLinks: 1000 });
+  const links = page.links.map(link => `- ${link.text && link.text !== link.url ? `${link.text}: ` : ""}${link.url}`);
+  const text = [page.title ? `Title: ${page.title}` : "", page.text, links.length ? `Links (${links.length}):\n${links.join("\n")}` : ""].filter(Boolean).join("\n\n");
+  if (!page.text.trim() && !links.length) throw new Error("The HTML page has no readable text (it may need JavaScript to show its content, which isn't run).");
+  return { text: bounded(text), notes: `Readable text${links.length ? ` and ${links.length} link${links.length === 1 ? "" : "s"}` : ""} of an HTML page. Scripts aren't run and the page isn't displayed; images, styles and navigation are omitted.${page.truncated ? " Only the first 32 million characters were read." : ""}` };
+}
 async function extract() {
   const extension = workerData.extension;
   let bytes;
@@ -157,6 +177,7 @@ async function extract() {
     }
     return { text: bounded(text), notes: "UTF-8 text. No code or formulas are executed." };
   }
+  if (extension === "html" || extension === "htm") return htmlFile(bytes);
   if (extension === "pdf") {
     if (!bytes.subarray(0, 5).equals(Buffer.from("%PDF-"))) throw new Error("The file is not a PDF.");
     const { getDocument } = await import("pdfjs-dist/legacy/build/pdf.mjs");
@@ -182,7 +203,7 @@ async function extract() {
         if (workerData.outputPath) parentPort.postMessage({ progress: pageNumber / document.numPages, stage: `Reading PDF page ${pageNumber} of ${document.numPages}` });
       }
       if (emptyPages === document.numPages) throw new Error("No selectable text found. Scanned PDFs need OCR, which is not included.");
-      return { text, notes: `${document.numPages} pages. Text only; layout and images omitted.${emptyPages ? ` ${emptyPages} pages had no selectable text.` : ""}` };
+      return { text, notes: `${document.numPages} page${document.numPages === 1 ? "" : "s"}. Text only; layout and images omitted.${emptyPages ? ` ${emptyPages} pages had no selectable text.` : ""}` };
     } finally { await loading.destroy(); }
   }
   if (extension === "docx") {
@@ -229,7 +250,7 @@ try {
   } else parentPort.postMessage({ ok: true, ...result });
 } catch (error) {
   const known = error instanceof Error ? error.message : "";
-  const safe = /limit|exceed|not |must |need OCR|No selectable|UTF-8|empty|binary|macros|damaged|encrypted/i.test(known);
+  const safe = /limit|exceed|not |must |need OCR|No selectable|UTF-8|empty|binary|macros|damaged|encrypted|HTML/i.test(known);
   parentPort.postMessage({ ok: false, error: error instanceof ImageRejection ? known.slice(0, 400)
     : safe ? known.slice(0, 220) : "The file could not be read. It may be damaged, encrypted, or unsupported." });
 }
