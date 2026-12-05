@@ -31,6 +31,8 @@ function applyTheme(theme: Theme) {
 
 type User = AppUser;
 type Transfer = { id: string; name: string; progress: number; fileId?: string; error?: string; active: boolean };
+/** The reply's connection ended before its last event (the reply itself goes on on the host). */
+class Disconnected extends Error { constructor() { super("The connection ended before the reply finished. Your saved chat will show its current state."); } }
 class RequestError extends Error { constructor(message: string, public status: number, public code?: string) { super(message); } }
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, { ...init, headers: { ...(init?.body && typeof init.body === "string" ? { "Content-Type": "application/json" } : {}), ...init?.headers } });
@@ -158,6 +160,11 @@ export function ChatApp() {
   const [uploading, setUploading] = useState(false);
   const [transfers, setTransfers] = useState<Transfer[]>([]);
   const [streamStage, setStreamStage] = useState("Waiting for the model");
+  /** Following a reply that is still running on the host (see the live effect), so its stage shows. */
+  const [rejoined, setRejoined] = useState(false);
+  const [followAgain, setFollowAgain] = useState(0);
+  /** The page came back while sending: its own connection was given up and the chat follows the reply instead. */
+  const handoff = useRef(false);
   const [mediaInfo, setMediaInfo] = useState<{ ready: boolean; model: string | null; message: string } | null>(null);
   const [sandboxInfo, setSandboxInfo] = useState<{ ready: boolean; message: string; libraries: string[]; limits: { wallSeconds: number; memoryBytes: number; workBytes: number; outputFiles: number; cpus: number } | null } | null>(null);
   const [filePreview, setFilePreview] = useState<{ name: string; text: string; notes: string; nextCursor: number | null; cursor: number; file: Attachment } | null>(null);
@@ -393,7 +400,7 @@ export function ChatApp() {
   useEffect(() => { setEditing(null); setExpanded(new Set()); setAtBottom(true); }, [detail?.chat.id, user?.id]);
 
   useEffect(() => {
-    if ((!remoteBusy && !researchActive) || busy || !detail) return;
+    if (!researchActive || busy || !detail) return;
     const id = detail.chat.id;
     const timer = setInterval(() => {
       api<ChatDetail>(`/api/chats/${id}`).then(result => {
@@ -401,7 +408,62 @@ export function ChatApp() {
       }).catch(error => setNotice(message(error)));
     }, 1500);
     return () => clearInterval(timer);
-  }, [remoteBusy, researchActive, busy, detail?.chat.id]);
+  }, [researchActive, busy, detail?.chat.id]);
+
+  // A reply still running on the host (sent before the page went to the background, lost its connection, or from another device):
+  // follow it live; when the connection drops again, reload the saved text and follow it again until it ends.
+  useEffect(() => {
+    if (!remoteBusy || busy || !detail) return;
+    const id = detail.chat.id;
+    const owner = userRef.current?.id;
+    const epoch = workspaceEpoch.current;
+    if (!owner) return;
+    const controller = new AbortController();
+    let alive = true;
+    void (async () => {
+      while (alive) {
+        try {
+          const response = await fetch(`/api/chats/${id}/live`, { method: "POST", signal: controller.signal, headers: { "x-model-chat-subject": owner } });
+          if (response.ok && response.status !== 204 && response.body) {
+            setRejoined(true);
+            const reader = response.body.getReader();
+            const decoder = new TextDecoder();
+            const lines = new LineSplitter();
+            try {
+              for (;;) {
+                const chunk = await reader.read();
+                for (const line of lines.push(decoder.decode(chunk.value, { stream: !chunk.done }))) applyLive(JSON.parse(line) as StreamEvent, id, owner, epoch);
+                if (chunk.done) break;
+              }
+              for (const line of lines.flush()) applyLive(JSON.parse(line) as StreamEvent, id, owner, epoch);
+            } finally { reader.releaseLock(); }
+          }
+        } catch { /* Dropped again: the saved text is reloaded below. */ }
+        finally { setRejoined(false); }
+        if (!alive) return;
+        try { await refreshChat(id); } catch { /* Shown on the next attempt. */ }
+        await new Promise(resolve => setTimeout(resolve, 1500));
+      }
+    })();
+    return () => { alive = false; controller.abort(); };
+  }, [remoteBusy, busy, detail?.chat.id, followAgain]);
+  // Coming back (the page was in the background, restored from the back-forward cache, or back online): show where the reply is now.
+  useEffect(() => {
+    let hiddenAt = 0;
+    const back = () => {
+      if (document.visibilityState === "hidden") { hiddenAt = Date.now(); return; }
+      // A reply being sent while the page was away: its connection may be dead without saying so, so the chat follows it instead.
+      if (generation.current && hiddenAt && Date.now() - hiddenAt > 1500) { handoff.current = true; generation.current.abort(); }
+      hiddenAt = 0;
+      // A request that failed while the page was away or offline ("Load failed") is out of date now.
+      setNotice(current => /^(Load failed|Failed to fetch|NetworkError|The network connection was lost)/i.test(current) ? "" : current);
+      setFollowAgain(value => value + 1);
+    };
+    document.addEventListener("visibilitychange", back);
+    window.addEventListener("pageshow", back);
+    window.addEventListener("online", back);
+    return () => { document.removeEventListener("visibilitychange", back); window.removeEventListener("pageshow", back); window.removeEventListener("online", back); };
+  }, []);
 
   useEffect(() => {
     if (!processing || !detail) return;
@@ -632,6 +694,42 @@ export function ChatApp() {
     const [updated, listed] = await Promise.all([api<ChatDetail>(`/api/chats/${id}`), api<{ chats: Chat[] }>("/api/chats")]);
     if (userRef.current && detailRef.current?.chat.id === id) { setDetail(updated); setChats(listed.chats); }
   }
+  /** A reply's live event (one being sent, or one rejoined after the page came back) applied to the chat on screen. */
+  function applyLive(item: StreamEvent, chatId: string, ownerId: string, epoch: number) {
+    if (userRef.current?.id !== ownerId || workspaceEpoch.current !== epoch) return;
+    if (item.type === "resume") {
+      setStreamStage(item.stage);
+      setDetail(previous => {
+        if (!previous || previous.chat.id !== chatId) return previous;
+        const has = previous.messages.some(m => m.id === item.assistant.id);
+        const messages = has ? previous.messages.map(m => m.id === item.assistant.id ? { ...m, ...item.assistant } : m)
+          : [...previous.messages.filter(m => m.id !== item.user.id), item.user, item.assistant];
+        return { ...previous, messages };
+      });
+    } else if (item.type === "progress") {
+      setStreamStage(item.stage);
+    } else if (item.type === "context") {
+      setDetail(previous => previous && previous.chat.id === chatId ? ({ ...previous, messages: previous.messages.map((m, index) => index === previous.messages.length - 1 ? { ...m, contextNote: item.note } : m) }) : previous);
+    } else if (item.type === "attachments") {
+      void api<{ attachments: Attachment[] }>(`/api/chats/${chatId}/files`).then(result => {
+        if (userRef.current?.id !== ownerId || workspaceEpoch.current !== epoch) return;
+        setDetail(previous => previous && previous.chat.id === chatId ? { ...previous, attachments: result.attachments } : previous);
+      }).catch(report);
+    } else if (item.type === "delta" || item.type === "replace") {
+      setDetail(previous => previous && previous.chat.id === chatId ? ({ ...previous, messages: previous.messages.map((m, index) => index === previous.messages.length - 1 ?
+        { ...m, content: item.type === "delta" ? m.content + item.text : item.text } : m) }) : previous);
+    } else if (item.type === "reasoning") {
+      setDetail(previous => previous && previous.chat.id === chatId ? ({ ...previous, messages: previous.messages.map((m, index) => index === previous.messages.length - 1 ?
+        { ...m, reasoning: item.replace ? item.text : (m.reasoning || "") + item.text } : m) }) : previous);
+    } else if (item.type === "code") {
+      setDetail(previous => previous && previous.chat.id === chatId ? { ...previous, codeLive: true, codeEvents: mergeCodeEvent(previous.codeEvents || [], item.event) } : previous);
+    } else if (item.type === "web") {
+      setDetail(previous => previous && previous.chat.id === chatId ? ({ ...previous, messages: previous.messages.map((m, index) => index === previous.messages.length - 1 ?
+        { ...m, sources: item.sources.length ? item.sources : m.sources } : m) }) : previous);
+    } else if (item.type === "done") {
+      setDetail(previous => previous && previous.chat.id === chatId ? ({ ...previous, messages: previous.messages.map(m => m.id === item.message.id ? item.message : m) }) : previous);
+    }
+  }
   /** Sends the composer's message, or with `edit` a new version of one of your earlier messages. */
   async function send(event?: FormEvent, textOnly = false, edit?: { id: string; content: string; keep: string[]; research: boolean }) {
     event?.preventDefault();
@@ -657,6 +755,10 @@ export function ChatApp() {
     let accepted = false;
     let done = false;
     const selectedFiles = edit || textOnly ? [] : pending;
+    // The messages before this one: if the connection drops before the reply's start arrives, a new message means it was received.
+    const known = new Set(detailRef.current?.messages.map(m => m.id) ?? []);
+    handoff.current = false;
+    let handedOver = false;
     try {
       if (!edit) await flushDraft(true);
       const chat = await ensureChat();
@@ -678,6 +780,7 @@ export function ChatApp() {
         const item = JSON.parse(line) as StreamEvent;
         if (userRef.current?.id !== ownerId || workspaceEpoch.current !== epoch) return;
         if (item.type === "error") throw new Error(item.error);
+        if (item.type === "done") done = true;
         if (item.type === "start") {
           accepted = true;
           setDetail(previous => {
@@ -692,31 +795,7 @@ export function ChatApp() {
                 : edit?.keep.includes(f.id) ? { ...f, linkedMessageIds: [...(f.linkedMessageIds ?? []), item.user.id] } : f),
             };
           });
-        } else if (item.type === "progress") {
-          setStreamStage(item.stage);
-        } else if (item.type === "context") {
-          setDetail(previous => previous && previous.chat.id === chatId ? ({ ...previous, messages: previous.messages.map((m, index) => index === previous.messages.length - 1 ? { ...m, contextNote: item.note } : m) }) : previous);
-        } else if (item.type === "attachments") {
-          const chatForFiles = chatId;
-          void api<{ attachments: Attachment[] }>(`/api/chats/${chatForFiles}/files`).then(result => {
-            if (userRef.current?.id !== ownerId || workspaceEpoch.current !== epoch) return;
-            setDetail(previous => previous && previous.chat.id === chatForFiles ? { ...previous, attachments: result.attachments } : previous);
-          }).catch(report);
-        } else if (item.type === "delta" || item.type === "replace") {
-          setDetail(previous => previous && previous.chat.id === chatId ? ({ ...previous, messages: previous.messages.map((m, index) => index === previous.messages.length - 1 ?
-            { ...m, content: item.type === "delta" ? m.content + item.text : item.text } : m) }) : previous);
-        } else if (item.type === "reasoning") {
-          setDetail(previous => previous && previous.chat.id === chatId ? ({ ...previous, messages: previous.messages.map((m, index) => index === previous.messages.length - 1 ?
-            { ...m, reasoning: item.replace ? item.text : (m.reasoning || "") + item.text } : m) }) : previous);
-        } else if (item.type === "code") {
-          setDetail(previous => previous && previous.chat.id === chatId ? { ...previous, codeLive: true, codeEvents: mergeCodeEvent(previous.codeEvents || [], item.event) } : previous);
-        } else if (item.type === "web") {
-          setDetail(previous => previous && previous.chat.id === chatId ? ({ ...previous, messages: previous.messages.map((m, index) => index === previous.messages.length - 1 ?
-            { ...m, sources: item.sources.length ? item.sources : m.sources } : m) }) : previous);
-        } else if (item.type === "done") {
-          done = true;
-          setDetail(previous => previous && previous.chat.id === chatId ? ({ ...previous, messages: previous.messages.map(m => m.id === item.message.id ? item.message : m) }) : previous);
-        }
+        } else applyLive(item, chatId!, ownerId!, epoch);
       };
       try {
         for (;;) {
@@ -728,11 +807,18 @@ export function ChatApp() {
           if (result.done) break;
         }
         if (buffer.trim()) apply(buffer);
-        if (!done) throw new Error("The connection ended before the reply finished. Your saved chat will show its current state.");
+        if (!done) throw new Disconnected();
       } finally { reader.releaseLock(); }
     } catch (error) {
       if (userRef.current?.id === ownerId && workspaceEpoch.current === epoch) {
-        report(error);
+        // The connection dropped (the page went to the background, or the network): the reply goes on in the chat on the host.
+        const dropped = error instanceof Disconnected || error instanceof TypeError || (error instanceof DOMException && error.name === "AbortError" && handoff.current);
+        if (dropped && chatId && !accepted) {
+          const saved = await api<ChatDetail>(`/api/chats/${chatId}`).catch(() => null);
+          if (saved?.messages.some(m => m.role === "user" && !known.has(m.id) && m.content === content)) accepted = true;
+        }
+        handedOver = dropped && accepted;
+        if (!handedOver) report(error);
         if (!accepted && edit) setEditing({ id: edit.id, text: edit.content, keep: edit.keep });
         else if (!accepted) {
           // Restore the unsent message without discarding anything typed since Send.
@@ -742,7 +828,8 @@ export function ChatApp() {
       }
     } finally {
       if (chatId && userRef.current?.id === ownerId && workspaceEpoch.current === epoch) {
-        try { await refreshChat(chatId); } catch (error) { report(error); }
+        // Still offline after a handover: the chat keeps trying to follow the reply, so this failure isn't news.
+        try { await refreshChat(chatId); } catch (error) { if (!handedOver) report(error); }
       }
       if (generation.current === controller) { setBusy(false); generation.current = null; }
       if (!edit) composer.current?.focus();
@@ -1363,9 +1450,9 @@ export function ChatApp() {
                   {codeChat && <div className="code-cards">{(detail!.codeEvents || []).filter(event => event.messageId === item.id).map(event =>
                     <CodeCard key={event.id} event={event} live={Boolean(detail!.codeLive) || streaming} showImages={codeReady} deciding={deciding.has(String((event.data.approval as { id?: string } | undefined)?.id))} onDecide={(id, decision) => void decide(id, decision)} />)}</div>}
                   {item.research && !item.content ? null : <div className="markdown">
-                    {item.content ? <Md text={item.content} /> : streaming ? <span className="pending-reply">{busy && /web/i.test(streamStage) ? <Globe size={14} className="stage-globe" aria-hidden="true" /> : <><i /><i /><i /></>}{busy ? streamStage : "Processing attachments or generating reply"}</span> : files.length ? null : <p className="muted">No answer was generated.</p>}
+                    {item.content ? <Md text={item.content} /> : streaming ? <span className="pending-reply">{(busy || rejoined) && /web/i.test(streamStage) ? <Globe size={14} className="stage-globe" aria-hidden="true" /> : <><i /><i /><i /></>}{busy || rejoined ? streamStage : "Processing attachments or generating reply"}</span> : files.length ? null : <p className="muted">No answer was generated.</p>}
                   </div>}
-                  {streaming && busy && item.content && <div className="tool-stage" role="status">{/web/i.test(streamStage) ? <Globe size={16} className="stage-globe" aria-hidden="true" /> : <LoaderCircle className="spin" size={16} />}{streamStage}</div>}
+                  {streaming && (busy || rejoined) && item.content && <div className="tool-stage" role="status">{/web/i.test(streamStage) ? <Globe size={16} className="stage-globe" aria-hidden="true" /> : <LoaderCircle className="spin" size={16} />}{streamStage}</div>}
                   {item.sources && item.sources.length > 0 && <Sources sources={item.sources} />}
                   {files.filter(f => f.preview || isImageFile(f)).map(file => {
                     const source = `/api/chats/${file.chatId}/files/${file.id}/preview`;

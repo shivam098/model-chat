@@ -482,7 +482,8 @@ export interface VoiceTurnMetrics {
   firstAudioStart?: number;
   done?: number;
   timing?: VoiceTiming;
-  outcome?: "done" | "empty" | "error" | "cancelled" | "dropped";
+  /** "background": the page went to the background mid-reply; the reply finished on the host and is in the chat. */
+  outcome?: "done" | "empty" | "error" | "cancelled" | "dropped" | "background";
   error?: string;
 }
 /** Seconds from the end of your speech to the start of the spoken answer, if both are known. */

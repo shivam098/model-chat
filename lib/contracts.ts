@@ -8,7 +8,7 @@ export const LIMITS = {
   chatFileCharacters: 60_000,
   /** A message can be a long paste (about 33k tokens); the request is still checked against the chosen model's window. */
   inputCharacters: 100_000,
-  outputCharacters: 32_000,
+  /** Reasoning is shown, not resent to the model; replies themselves have no app limit (only the model's own output maximum). */
   reasoningCharacters: 32_000,
   codeEventText: 64_000,
   webSources: 8,
@@ -139,6 +139,8 @@ export interface Model {
 }
 export type StreamEvent =
   | { type: "start"; user: Message; assistant: Message }
+  /** Rejoining a reply that is still running (GET /api/chats/:chatId/live): the turn as it is now; later events follow. */
+  | { type: "resume"; user: Message; assistant: Message; stage: string }
   | { type: "delta"; text: string }
   | { type: "replace"; text: string }
   | { type: "reasoning"; text: string; replace?: boolean }

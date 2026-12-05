@@ -97,7 +97,7 @@ export function finalizeReport(report: string, sources: Source[]) {
   const others = sources.filter(source => !number.has(source.n));
   if (cited.length) body += `\n\n## Sources\n\n${cited.map(source => `${source.n}. [${linkText(source.title) || host(source.url)}](${linkTarget(source.url)}) · ${host(source.url)}`).join("\n")}`;
   if (others.length) body += `\n\n*Also read:* ${others.map(source => `[${linkText(source.title) || host(source.url)}](${linkTarget(source.url)})`).join(" · ")}`;
-  return { content: body.slice(0, LIMITS.outputCharacters), cited, others: others.map((source, index) => ({ n: cited.length + index + 1, url: source.url, title: source.title })) };
+  return { content: body, cited, others: others.map((source, index) => ({ n: cited.length + index + 1, url: source.url, title: source.title })) };
 }
 
 /** Creates the research turn (question + reply) and drafts its plan in the background. */

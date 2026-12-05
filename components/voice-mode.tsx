@@ -786,7 +786,18 @@ class VoiceEngine {
    * Barge-in or a tap: silence at once, cancel the reply (the host keeps its partial text, as with Stop), and listen. The voice
    * session's stop cancels this turn even if its reply hasn't started yet; the chat's stop covers a reply already running.
    */
-  private interrupt(listen: boolean) {
+  /** The page went to the background: playback stops, but the reply goes on and is saved on the host, where the chat shows it. */
+  private leaveReply() {
+    this.stopPlayback();
+    this.vad.setEchoGuard(false);
+    const reply = this.reply;
+    this.reply = null;
+    if (!reply) return;
+    reply.interrupted = true;
+    reply.controller.abort();
+    reply.turn.metrics.outcome = reply.done ? reply.turn.metrics.outcome ?? "done" : "background";
+    if (reply.chatId) this.afterTurn(reply.chatId);
+  }  private interrupt(listen: boolean) {
     this.stopPlayback();
     this.vad.setEchoGuard(false);
     const reply = this.reply;
@@ -847,7 +858,7 @@ class VoiceEngine {
   private pause() {
     if (this.closed || this.phase === "paused" || this.phase === "error") return;
     this.dropUtterance();
-    this.interrupt(false);
+    this.leaveReply();
     this.stopMic();
     this.resumeCamera = this.visualKind === "camera";
     if (this.resumeCamera) this.stopVisual();

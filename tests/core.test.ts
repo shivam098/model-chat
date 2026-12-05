@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import path from "node:path";
 import { Store } from "../lib/store";
 import { buildPrompt } from "../lib/context";
-import { createChatStream, stopReply } from "../lib/stream";
+import { createChatStream, followReply, stopReply } from "../lib/stream";
 import { modelPromptTokens, replyReasoningEffort, safeSessionConfig } from "../lib/copilot";
 import type { ModelInfo } from "@github/copilot-sdk";
 import { assertLocalRequest, readBytes } from "../lib/http";
@@ -115,14 +115,64 @@ test("cancellation is owned, persists partial output, and releases generation lo
     assert.equal(store.messages("alice", chat.id).at(-1)?.content, "ok");
   } finally { db.close(); }
 });
-test("output limit and empty replies are explicit saved states", async () => {
+test("replies have no app length limit; empty replies are an explicit saved state", async () => {
   const { db, store, chat } = fixture();
   try {
-    await createChatStream(store, "alice", chat.id, "Big", "m", [], "", async input => input.onDelta("a".repeat(32_001)), new AbortController().signal).text();
+    await createChatStream(store, "alice", chat.id, "Big", "m", [], "", async input => { for (let part = 0; part < 4; part++) input.onDelta("a".repeat(40_000)); }, undefined).text();
     const last = store.messages("alice", chat.id).at(-1)!;
-    assert.equal(last.content.length, 32_000); assert.equal(last.status, "cancelled"); assert.match(last.error!, /limit/);
-    await createChatStream(store, "alice", chat.id, "Empty", "m", [], "", async () => {}, new AbortController().signal).text();
+    assert.equal(last.content.length, 160_000); assert.equal(last.status, "complete"); assert.equal(last.error, null);
+    await createChatStream(store, "alice", chat.id, "Empty", "m", [], "", async () => {}, undefined).text();
     assert.equal(store.messages("alice", chat.id).at(-1)?.status, "error");
+  } finally { db.close(); }
+});
+test("a reply goes on when its browser goes away; a page that comes back rejoins it, and only Stop or the owner ends it", async () => {
+  const { db, store, chat } = fixture();
+  try {
+    let release!: () => void;
+    const more = new Promise<void>(resolve => { release = resolve; });
+    let aborted = false;
+    const response = createChatStream(store, "alice", chat.id, "Long answer", "m", [], "", async input => {
+      input.signal.addEventListener("abort", () => { aborted = true; }, { once: true });
+      input.onDelta("First part. ");
+      await more;
+      input.onDelta("Second part.");
+    }, undefined);
+    // The phone puts the page in the background: the connection is closed.
+    const reader = response.body!.getReader();
+    await reader.read();
+    await reader.cancel();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(aborted, false, "closing the connection doesn't stop the reply");
+    assert.equal(store.messages("alice", chat.id).at(-1)?.status, "streaming");
+    // Another account can't follow it; the page that comes back gets the text so far, then the rest, once.
+    assert.throws(() => followReply(store, "bob", chat.id), /not found/);
+    const rejoined = followReply(store, "alice", chat.id)!;
+    release();
+    const events = (await rejoined.text()).trim().split("\n").map(line => JSON.parse(line));
+    assert.equal(events[0].type, "resume");
+    assert.equal(events[0].assistant.content, "First part. ");
+    assert.deepEqual(events.filter(event => event.type === "delta").map(event => event.text), ["Second part."]);
+    assert.equal(events.at(-1).type, "done");
+    assert.equal(store.messages("alice", chat.id).at(-1)?.content, "First part. Second part.");
+    assert.equal(store.messages("alice", chat.id).at(-1)?.status, "complete");
+    assert.equal(followReply(store, "alice", chat.id), null, "nothing to follow once it ended");
+    // Stop still works for a reply nobody is watching, and a stop signal (voice mode's interruption) ends it too.
+    const unwatched = createChatStream(store, "alice", chat.id, "Again", "m", [], "", async input => {
+      input.onDelta("partial");
+      await new Promise((_, reject) => input.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true }));
+    }, undefined);
+    await unwatched.body!.cancel();
+    stopReply(store, "alice", chat.id);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(store.messages("alice", chat.id).at(-1)?.status, "cancelled");
+    const interruption = new AbortController();
+    const spoken = createChatStream(store, "alice", chat.id, "Spoken", "m", [], "", async input => {
+      input.onDelta("partial");
+      await new Promise((_, reject) => input.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true }));
+    }, interruption.signal);
+    interruption.abort();
+    await spoken.text();
+    assert.equal(store.messages("alice", chat.id).at(-1)?.status, "cancelled");
   } finally { db.close(); }
 });
 test("model context metadata uses positive reported limits, never a zero placeholder or an invented capacity", () => {

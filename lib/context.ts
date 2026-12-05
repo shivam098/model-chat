@@ -72,7 +72,7 @@ export function modelPromptLimit(model: Pick<ModelInfo, "capabilities" | "billin
   const limits = model.capabilities.limits;
   const positive = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value > 0;
   const advertised = positive(limits.max_prompt_tokens) ? limits.max_prompt_tokens : positive(limits.max_context_window_tokens)
-    ? limits.max_context_window_tokens - Math.min(positive(limits.max_output_tokens) ? limits.max_output_tokens : 0, 32_000) : undefined;
+    ? limits.max_context_window_tokens - (positive(limits.max_output_tokens) ? limits.max_output_tokens : 0) : undefined;
   if (positive(tier)) return advertised ? Math.min(tier, advertised) : tier;
   return advertised;
 }

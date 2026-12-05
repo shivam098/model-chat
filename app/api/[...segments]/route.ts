@@ -29,7 +29,7 @@ import { discardPrewarm, discardSessionPrewarms, prewarm, takePrewarmed, type Pr
 import { accepted, Speculation } from "@/lib/voice/speculation";
 import { VOICE_STYLE } from "@/lib/voice/speech-text";
 import { voiceTurn } from "@/lib/voice/turn";
-import { createChatStream, stopReply, stopSessionReplies, hasSessionReply, type StreamSecurity } from "@/lib/stream";
+import { createChatStream, followReply, stopReply, stopSessionReplies, hasSessionReply, type StreamSecurity } from "@/lib/stream";
 import { disposeCodeChat, handleCodeApi, handleCodeMessage } from "@/lib/coding/routes";
 import { hasCodeSession } from "@/lib/coding/agent";
 import { tunnelMode } from "@/lib/config";
@@ -322,7 +322,8 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
         }
       };
       // Starts it as the chat's reply: with its own runner, or (voice mode) one adopting the reply started speculatively at the pause.
-      const stream = (run: ReplyRunner = runner, signal: AbortSignal = request.signal) => createChatStream(store, user.id, chatId, body.content, body.model, body.fileIds, turn.prompt, run, signal,
+      // It runs on even if the browser goes away; `stop` (voice mode's interruption) ends it, as does Stop in the chat.
+      const stream = (run: ReplyRunner = runner, stop?: AbortSignal) => createChatStream(store, user.id, chatId, body.content, body.model, body.fileIds, turn.prompt, run, stop,
         editSecurity(edit?.editOf), undefined, { thinking: replyReasoningEffort(model, body.thinking) ?? null, edit, voice: Boolean(planned?.voice) });
       return { prompt: turn.prompt, runner, stream, model };
     };
@@ -412,6 +413,12 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
     if (s.length === 3 && s[2] === "stop" && method === "POST") {
       run("message.stop", chatId, () => { stopReply(store, user.id, chatId); cancelResearch({ store, guard }, user.id, chatId); });
       return Response.json({ ok: true });
+    }
+    // A page coming back to a reply that is still running (it was in the background, lost its connection, or is another device).
+    // A POST, like sending: Cloudflare's tunnel holds back a streamed GET response until it ends (measured: 19 s, all at once).
+    if (s.length === 3 && s[2] === "live" && method === "POST") {
+      guard.check(ctx);
+      return followReply(store, user.id, chatId) ?? new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
     }
     // Shows another version of an edited message; the conversation (and the model's context) follows that branch from then on.
     if (s.length === 3 && s[2] === "branch" && method === "POST") {
@@ -545,14 +552,14 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
               store.assertIdle(user.id, chatId);
               // The reply started at the pause becomes this turn's reply: what it held so far first, then the rest as it arrives.
               const response = createChatStream(store, user.id, chatId, content, model.id, [], content, input => speculation.adopt(keepingContextNote(chatId, input)),
-                request.signal, streamSecurity, undefined, { thinking: replyReasoningEffort(model, thinking) ?? null, voice: true });
+                vs.turnSignal(body.turn), streamSecurity, undefined, { thinking: replyReasoningEffort(model, thinking) ?? null, voice: true });
               return { response, prewarmed: () => Boolean(speculation.prepared?.claimed()), release: () => undefined, speculative: true, speculations: vs.speculations(body.turn) };
             } catch (error) { speculation.discard(); throw error; }
           }
           speculation?.discard();
           const prepared = await vs.takePrepared(key);
           const plan = prepared?.plan ?? await makeReplyPlan(chatId, model, thinking, body.web, VOICE_STYLE);
-          const response = (await buildReply(chatId, { content, model: model.id, thinking, fileIds, browser: false, keepFileIds: [] }, { plan, prepared: prepared?.session, voice: true })).stream();
+          const response = (await buildReply(chatId, { content, model: model.id, thinking, fileIds, browser: false, keepFileIds: [] }, { plan, prepared: prepared?.session, voice: true })).stream(undefined, vs.turnSignal(body.turn));
           return { response, prewarmed: () => Boolean(prepared?.session.claimed()), release: () => { void prepared?.session.close(); }, speculations: vs.speculations(body.turn) };
         },
         audit: (outcome, reason) => guard.record(ctx, "voice.turn", chatId, outcome, reason, true),

@@ -151,5 +151,5 @@ export async function handleCodeMessage(request: Request, ctx: AccessContext, gu
     security.check();
     if (!codingStatus(request, ctx, guard).available) throw new AppError(403, "Coding access ended.");
   } };
-  return createChatStream(store, user.id, chatId, body.content, body.model, [], body.content, wrapped, request.signal, codingSecurity, undefined, { thinking: effort ?? null, ...(base ? { edit: { editOf: body.editOf! } } : {}) });
+  return createChatStream(store, user.id, chatId, body.content, body.model, [], body.content, wrapped, undefined, codingSecurity, undefined, { thinking: effort ?? null, ...(base ? { edit: { editOf: body.editOf! } } : {}) });
 }
