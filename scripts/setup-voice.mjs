@@ -86,7 +86,7 @@ if (result.status !== 0 || !probe.ok) throw new Error(probe.error || "The local 
 mkdirSync(data, { recursive: true, mode: 0o700 });
 writeFileSync(path.join(data, "voice-config.json"), JSON.stringify({
   python: probe.python,
-  stt: { ...probe.stt, workers: 2, threads: sttThreads, beamSize: 1, window: "trim", padSeconds: 1.0 },
+  stt: { ...probe.stt, workers: 2, threads: sttThreads, beamSize: 1, window: "trim", padSeconds: 1.0, dualDecodeSeconds: 2.5 },
   tts: { ...probe.tts, workers: 2, threads: ttsThreads, defaultVoice: VOICES[0].id, voices: VOICES },
   versions: probe.versions,
 }, null, 2), { mode: 0o600 });

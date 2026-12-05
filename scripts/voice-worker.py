@@ -26,6 +26,10 @@ HINGLISH_PROMPT = "हाँ, मैं आज office जा रहा हूँ
 # Seconds of speech below which a detection gives way to the previous turn's language. Whisper heard most Hindi under
 # 2.5 s as English, usually with a share above 0.99, so the share cannot tell; it never heard English as Hindi (2026-12-04).
 WEAK_DETECTION_SECONDS = {"en": 2.5, "hi": 0.0}
+# Speech shorter than this is decoded in both languages and the likelier text kept (see dual_language). Chosen by the
+# user (2026-12-05): on short test phrases Hindi was right 75 % of the time instead of 41 %, English 90 % instead of 100 %,
+# for a median 0.13 s on those turns only. stt.dualDecodeSeconds overrides it; 0 turns it off.
+DUAL_DECODE_SECONDS = 2.5
 # kokoro-onnx accepts 0.5-2.0; Hindi at 1.5 already doubled the Whisper round-trip error, so effective speed stops there.
 SPEED_RANGE = (0.7, 1.5)
 DEVANAGARI = re.compile(r"[\u0900-\u097F]")
@@ -98,9 +102,7 @@ class Listener:
         self.tokenizers = {lang: Tokenizer(self.model.hf_tokenizer, True, task="transcribe", language=lang) for lang in ("en", "hi")}
         self.suppress = get_suppressed_tokens(self.tokenizers["en"], [-1])
         self.vad = VadOptions(min_silence_duration_ms=500, speech_pad_ms=200, max_speech_duration_s=28)
-        # Speech shorter than this is decoded in both languages (see dual_language). Off by default: it missed the accuracy
-        # bar (short Hindi 75 %, short English 89.6 % correct) and adds a median 0.13 s to those turns.
-        dual = stt.get("dualDecodeSeconds", 0)
+        dual = stt.get("dualDecodeSeconds", DUAL_DECODE_SECONDS)
         if dual is not None and (not isinstance(dual, (int, float)) or isinstance(dual, bool) or not 0 <= dual <= 10):
             raise VoiceError("stt.dualDecodeSeconds must be a number from 0 to 10.")
         self.dual_seconds = float(dual or 0)
@@ -578,17 +580,18 @@ def main():
         if args.role == "stt":
             worker = Listener(section, threads)
             worker.warm_up()
-            ready = {"stt": {"model": worker.name, "compute": "int8", "beamSize": worker.beam, "threads": threads}}
+            ready = {"stt": {"model": worker.name, "compute": "int8", "beamSize": worker.beam, "threads": threads, "dualDecodeSeconds": worker.dual_seconds}}
         else:
             worker = Speaker(section, threads)
             worker.warm_up()
-            ready = {"tts": {"engine": "kokoro", "threads": threads, "sampleRate": TTS_RATE, "voices": [
+            ready = {"tts": {"engine": "kokoro", "threads": threads, "sampleRate": TTS_RATE, "hindiRate": worker.hindi_rate, "voices": [
                 {key: voice[key] for key in ("id", "name", "languages", "gender")} for voice in section["voices"]]}}
     except Exception as error:
         log(f"voice-worker: startup failed: {type(error).__name__}: {error}")
         respond(out, {"event": "error", "role": args.role, "error": str(error) if isinstance(error, VoiceError) else "The local speech model could not be loaded. Run npm run setup:voice."})
         sys.exit(1)
     extra = {"espeak-ng": worker.espeak} if args.role == "tts" else {}
+    log(f"voice-worker: {args.role} ready: " + json.dumps({key: value for key, value in ready[args.role].items() if key != "voices"}))
     respond(out, {"event": "ready", "role": args.role, **ready, "versions": {**versions(args.role), **extra}})
     serve(worker, out)
 
