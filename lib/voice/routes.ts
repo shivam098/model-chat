@@ -18,6 +18,21 @@ export interface VoiceTurnChoice { chatId: string; model: string; thinking?: Thi
 export type PrepareVoiceTurn = (vs: ReturnType<typeof voiceSession>, input: VoiceTurnChoice) => Promise<void>;
 /** Starts the turn's reply speculatively at a pause (the turn's transcript so far, with these settings); see Speculation. */
 export type SpeculateVoiceTurn = (vs: ReturnType<typeof voiceSession>, turn: string, seq: number, input: VoiceTurnChoice) => void;
+/** Where opening voice mode got to in the browser (see VoiceEngine.diagnose): names and numbers only, never audio or content. */
+const word = (max: number) => z.string().regex(new RegExp(`^[A-Za-z0-9_-]{1,${max}}$`));
+const diagnosticSchema = z.object({
+  outcome: z.enum(["connected", "failed", "abandoned"]),
+  step: z.enum(["session", "permission", "wake", "tap", "capture", "sound"]),
+  error: word(40).nullable(),
+  ms: z.number().int().min(0).max(24 * 3_600_000),
+  sampleRate: z.number().int().min(0).max(768_000).nullable(),
+  audioState: word(20).nullable(),
+  capture: z.enum(["audioworklet", "scriptprocessor"]).nullable(),
+  fallback: word(40).nullable(),
+  frames: z.number().int().min(0).max(1_000_000),
+  standalone: z.boolean(),
+  device: z.enum(["iphone", "phone", "computer"]),
+}).strict();
 const choiceSchema = z.object({ chatId: z.uuid(), model: z.string().min(1).max(128), thinking: z.enum(THINKING_LEVELS).nullish(), web: z.boolean().default(false) }).strict();
 
 export async function handleVoiceApi(request: Request, s: string[], ctx: AccessContext, guard: AccessService, turns: { prepare: PrepareVoiceTurn; speculate: SpeculateVoiceTurn }): Promise<Response> {
@@ -34,6 +49,13 @@ export async function handleVoiceApi(request: Request, s: string[], ctx: AccessC
     return Response.json(status);
   }
   if (ctx.delegationId) { guard.record(ctx, "voice.request", null, "denied", "acting", true); throw new AppError(403, VOICE_ACTING); }
+  if (s.length === 2 && s[1] === "diagnostic" && method === "POST") {
+    const d = await readJson(request, diagnosticSchema, 4096);
+    const reason = `${d.outcome} step=${d.step} error=${d.error ?? "-"} ms=${d.ms} rate=${d.sampleRate ?? "-"} audio=${d.audioState ?? "-"} capture=${d.capture ?? "-"}`
+      + ` fallback=${d.fallback ?? "-"} frames=${d.frames} standalone=${d.standalone ? 1 : 0} device=${d.device}`;
+    guard.record(ctx, "voice.connect", null, d.outcome === "connected" ? "allowed" : "error", reason, true);
+    return Response.json({ ok: true });
+  }
   if (s.length === 2 && s[1] === "sessions" && method === "POST") {
     const availability = voiceAvailability();
     if (!availability.available) throw new AppError(503, availability.reason);

@@ -14,6 +14,7 @@ import { cleanTranscript, voiceTurn } from "../lib/voice/turn";
 import { closeVoiceSession, openVoiceSession, voiceSession } from "../lib/voice/session";
 import { accepted, Speculation } from "../lib/voice/speculation";
 import { setVoiceEngine } from "../lib/voice/worker";
+import { handleVoiceApi } from "../lib/voice/routes";
 import type { VoiceStreamEvent } from "../lib/contracts";
 
 function fixture() {
@@ -374,4 +375,28 @@ test("read aloud speaks a saved reply piece by piece with the chosen voice and s
     await new Promise(resolve => setTimeout(resolve, 30));
     assert.ok(asked.length <= 2, asked.map(item => item.text).join(" | "));
   } finally { setVoiceEngine(null); }
+});
+
+test("opening voice mode reports where it got to: names and numbers only, never while acting", async () => {
+  const { db, access } = fixture();
+  const ctx = access.resolve("alice", "alice-session");
+  const turns = { prepare: async () => undefined, speculate: () => undefined };
+  const post = (body: unknown, context = ctx) => handleVoiceApi(new Request("http://127.0.0.1/api/voice/diagnostic", {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }), ["voice", "diagnostic"], context, access, turns);
+  const failed = { outcome: "failed", step: "sound", error: "Problem", ms: 20512, sampleRate: 44100, audioState: "interrupted", capture: "audioworklet",
+    fallback: null, frames: 0, standalone: true, device: "iphone" };
+  assert.equal((await post(failed)).status, 200);
+  assert.equal((await post({ ...failed, outcome: "connected", step: "sound", error: null, frames: 40, audioState: "running", standalone: false, device: "computer" })).status, 200);
+  const rows = () => db.prepare("SELECT outcome,reason,subjectId FROM app_audit WHERE action='voice.connect' ORDER BY rowid").all();
+  assert.deepEqual(rows(), [
+    { outcome: "error", subjectId: "alice", reason: "failed step=sound error=Problem ms=20512 rate=44100 audio=interrupted capture=audioworklet fallback=- frames=0 standalone=1 device=iphone" },
+    { outcome: "allowed", subjectId: "alice", reason: "connected step=sound error=- ms=20512 rate=44100 audio=running capture=audioworklet fallback=- frames=40 standalone=0 device=computer" },
+  ]);
+  // No free text or extra fields (nothing said, no transcript), and no unknown steps.
+  await assert.rejects(post({ ...failed, error: "Mic said hello" }), /invalid|expected|match/i);
+  await assert.rejects(post({ ...failed, transcript: "hello" }), /invalid|unrecognized|expected/i);
+  await assert.rejects(post({ ...failed, step: "speaking" }), /invalid|expected/i);
+  // Never while acting as another user.
+  await assert.rejects(post(failed, { ...ctx, delegationId: "acting-1" }));
+  assert.equal(rows().length, 2);
 });

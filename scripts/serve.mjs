@@ -136,6 +136,7 @@ function shutdown() {
   if (stopping) return;
   stopping = true;
   globalThis.modelChatStopFileQueue?.();
+  globalThis.modelChatStopVoiceWorkers?.();
   server.close();
   app.close().then(() => process.exit(0), error => { console.error(error.message); process.exit(1); });
   setTimeout(() => process.exit(0), 3000).unref();

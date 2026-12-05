@@ -20,7 +20,6 @@ const configSchema = z.object({
     defaultVoice: z.string().optional() }).passthrough(),
 }).passthrough();
 export type VoiceConfig = z.infer<typeof configSchema>;
-const IDLE_MS = 15 * 60_000;
 const READY_MS = 180_000;
 const REQUEST_MS = 60_000;
 export const voiceConfigPath = () => path.join(dataDirectory, "voice-config.json");
@@ -46,7 +45,7 @@ class Worker {
   ready?: Promise<void>;
   current?: Pending;
   private buffer = "";
-  constructor(readonly role: Role, readonly index: number, private onIdle: () => void) {}
+  constructor(readonly role: Role, readonly index: number, private onIdle: () => void, private onExit: (worker: Worker) => void = () => undefined) {}
   start(config: VoiceConfig) {
     if (this.ready) return this.ready;
     const threads = (this.role === "stt" ? config.stt.threads : config.tts.threads) ?? (this.role === "stt" ? 8 : 4);
@@ -84,6 +83,7 @@ class Worker {
         if (errors.trim()) console.error(`[model-chat] Voice ${this.role} worker: ${errors.trim().split("\n").slice(-3).join(" | ").slice(0, 400)}`);
         this.child = undefined; this.ready = undefined; this.buffer = "";
         this.onIdle();
+        this.onExit(this);
       });
       child.once("error", () => reject(new AppError(503, "The local speech engine couldn't start. The host owner can run npm run setup:voice.")));
     });
@@ -105,19 +105,17 @@ class Worker {
 class Pool {
   workers: Worker[] = [];
   queue: Pending[] = [];
-  lastUsed = Date.now();
   stats = { requests: 0, busyMs: 0, waitMs: 0 };
   private config?: VoiceConfig;
+  private exits: number[] = [];
   constructor(readonly role: Role) {}
   size(config: VoiceConfig) { return (this.role === "stt" ? config.stt.workers : config.tts.workers) ?? 1; }
   async warm(config: VoiceConfig) {
-    this.lastUsed = Date.now();
     this.config = config;
-    while (this.workers.length < this.size(config)) this.workers.push(new Worker(this.role, this.workers.length, () => this.pump()));
+    while (this.workers.length < this.size(config)) this.workers.push(new Worker(this.role, this.workers.length, () => this.pump(), worker => this.restart(worker)));
     await Promise.all(this.workers.map(worker => worker.start(config)));
   }
   request(config: VoiceConfig, payload: Record<string, unknown>, signal?: AbortSignal) {
-    this.lastUsed = Date.now();
     void this.warm(config).catch(() => undefined);
     const id = `${this.role}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     return new Promise<Record<string, unknown>>((resolve, reject) => {
@@ -151,7 +149,19 @@ class Pool {
       }, error => { const next = this.queue.shift(); next?.reject(error instanceof Error ? error : new Error(String(error))); });
     }
   }
-  stop() { for (const worker of this.workers) worker.stop(); this.workers = []; }
+  /**
+   * Workers stay loaded for as long as the app runs (about 2.8 GB in all), so voice never waits for a cold start. One that stops
+   * (a crash, or a request that hung and was ended) starts again by itself, more slowly if it keeps stopping.
+   */
+  private restart(worker: Worker) {
+    if (!this.config || !this.workers.includes(worker)) return;
+    const now = Date.now();
+    this.exits = [...this.exits.filter(at => now - at < 10 * 60_000), now];
+    const delay = Math.min(5 * 60_000, 2000 * 2 ** Math.min(this.exits.length - 1, 8));
+    const config = this.config;
+    setTimeout(() => { if (this.workers.includes(worker) && !worker.child) void worker.start(config).then(() => this.pump(), () => undefined); }, delay).unref?.();
+  }
+  stop() { const workers = this.workers; this.workers = []; for (const worker of workers) worker.stop(); }
   get busy() { return this.workers.filter(worker => worker.current).length; }
 }
 
@@ -159,20 +169,14 @@ export interface VoiceEngine {
   transcribe(pcm: Buffer, signal?: AbortSignal, prompt?: string, previous?: Transcript["language"]): Promise<Transcript>;
   speak(text: string, voice: string, speed: number, signal?: AbortSignal): Promise<Speech>;
 }
-const state = globalThis as typeof globalThis & { modelChatVoicePools?: Record<Role, Pool>; modelChatVoiceSweep?: ReturnType<typeof setInterval>; modelChatVoiceUsers?: () => number; modelChatVoiceEngine?: VoiceEngine };
+const state = globalThis as typeof globalThis & { modelChatVoicePools?: Record<Role, Pool>; modelChatVoiceEngine?: VoiceEngine; modelChatStopVoiceWorkers?: () => void };
 /** For tests: replace the Python workers. */
 export function setVoiceEngine(engine: VoiceEngine | null) { state.modelChatVoiceEngine = engine ?? undefined; }
 const pools = state.modelChatVoicePools ||= { stt: new Pool("stt"), tts: new Pool("tts") };
 
-/** Starts (or keeps) both workers warm; resolves once they're ready. `activeSessions` lets the idle sweep keep them while voice mode is open. */
-export async function warmVoice(activeSessions: () => number) {
+/** Starts both workers (or confirms they're running); resolves once they're ready. They then stay loaded until the app stops. */
+export async function warmVoice() {
   const config = readVoiceConfig();
-  state.modelChatVoiceUsers = activeSessions;
-  state.modelChatVoiceSweep ||= setInterval(() => {
-    const idle = (state.modelChatVoiceUsers?.() ?? 0) === 0;
-    for (const pool of Object.values(pools)) if (idle && pool.workers.length && !pool.busy && !pool.queue.length && Date.now() - pool.lastUsed > IDLE_MS) pool.stop();
-  }, 60_000);
-  state.modelChatVoiceSweep.unref?.();
   await Promise.all([pools.stt.warm(config), pools.tts.warm(config)]);
 }
 export interface Transcript { text: string; language: "en" | "hi"; audioMs: number; elapsedMs: number }
@@ -197,3 +201,5 @@ export function voiceLoad() {
   return Object.fromEntries(Object.entries(pools).map(([role, pool]) => [role, { workers: pool.workers.length, busy: pool.busy, queued: pool.queue.length, ...pool.stats }]));
 }
 export function stopVoiceWorkers() { for (const pool of Object.values(pools)) pool.stop(); }
+/** The launcher stops the workers (and their automatic restarts) when the server shuts down. */
+state.modelChatStopVoiceWorkers = stopVoiceWorkers;

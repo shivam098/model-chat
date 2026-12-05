@@ -139,7 +139,7 @@ export interface Model {
 }
 export type StreamEvent =
   | { type: "start"; user: Message; assistant: Message }
-  /** Rejoining a reply that is still running (GET /api/chats/:chatId/live): the turn as it is now; later events follow. */
+  /** Rejoining a reply that is still running (POST /api/chats/:chatId/live): the turn as it is now; later events follow. */
   | { type: "resume"; user: Message; assistant: Message; stage: string }
   | { type: "delta"; text: string }
   | { type: "replace"; text: string }

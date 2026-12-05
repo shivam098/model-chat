@@ -63,8 +63,12 @@ export function unlockVoiceAudio(): AudioContext | null {
 }
 
 /** The microphone tap: an AudioWorklet (or, where that's missing, a ScriptProcessor), one per AudioContext. */
-interface Capture { node: AudioNode; listener: ((samples: Float32Array) => void) | null }
+interface Capture { node: AudioNode; listener: ((samples: Float32Array) => void) | null; kind: "audioworklet" | "scriptprocessor"; fallback?: string }
+/** Loading the worklet normally takes milliseconds; on an iPhone whose audio was interrupted it can never finish. */
+const WORKLET_MS = 4000;
 const captures = new WeakMap<AudioContext, Promise<Capture>>();
+/** Contexts whose worklet loaded but never delivered sound: they use the ScriptProcessor from then on. */
+const silentWorklets = new WeakSet<AudioContext>();
 function captureFor(context: AudioContext) {
   let made = captures.get(context);
   if (!made) {
@@ -75,21 +79,26 @@ function captureFor(context: AudioContext) {
   return made;
 }
 async function createCapture(context: AudioContext): Promise<Capture> {
-  const capture: Capture = { node: context.destination, listener: null };
+  const capture: Capture = { node: context.destination, listener: null, kind: "scriptprocessor" };
   // Capture nodes only run when connected onwards; a muted gain keeps the microphone out of the speakers.
   const sink = context.createGain();
   sink.gain.value = 0;
   sink.connect(context.destination);
-  if (context.audioWorklet && typeof AudioWorkletNode === "function") {
-    await context.audioWorklet.addModule("/voice-capture-worklet.js");
-    const node = new AudioWorkletNode(context, "voice-capture", {
-      numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1], channelCount: 1, channelCountMode: "explicit", channelInterpretation: "speakers",
-      processorOptions: { frameMs: 20 },
-    });
-    node.port.onmessage = (event: MessageEvent<Float32Array>) => capture.listener?.(event.data);
-    node.connect(sink);
-    capture.node = node;
-    return capture;
+  if (silentWorklets.has(context)) capture.fallback = "silent";
+  else if (context.audioWorklet && typeof AudioWorkletNode === "function") {
+    try {
+      await Promise.race([context.audioWorklet.addModule("/voice-capture-worklet.js"),
+        new Promise((_, reject) => setTimeout(() => reject(new DOMException("The audio worklet didn't load.", "TimeoutError")), WORKLET_MS))]);
+      const node = new AudioWorkletNode(context, "voice-capture", {
+        numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1], channelCount: 1, channelCountMode: "explicit", channelInterpretation: "speakers",
+        processorOptions: { frameMs: 20 },
+      });
+      node.port.onmessage = (event: MessageEvent<Float32Array>) => capture.listener?.(event.data);
+      node.connect(sink);
+      capture.node = node;
+      capture.kind = "audioworklet";
+      return capture;
+    } catch (error) { capture.fallback = errorName(error) || "Error"; }
   }
   const processor = context.createScriptProcessor(2048, 1, 1);
   processor.onaudioprocess = event => capture.listener?.(new Float32Array(event.inputBuffer.getChannelData(0)));
@@ -97,6 +106,21 @@ async function createCapture(context: AudioContext): Promise<Capture> {
   capture.node = processor;
   return capture;
 }
+
+/** What voice mode is doing while it connects, shown with the seconds it has taken (see VoiceEngine.step). */
+const STEPS = {
+  session: "Starting voice chat",
+  permission: "Waiting for the microphone. Allow it if your browser asks.",
+  wake: "Turning on sound",
+  tap: "The browser paused sound. Tapping the circle turns it on.",
+  capture: "Starting audio processing",
+  sound: "Waiting for sound from the microphone",
+} as const;
+type Step = keyof typeof STEPS;
+/** No sound from the microphone this long after it opened: the audio is asleep (an iPhone after an interruption), so ask for a tap. */
+const SOUND_MS = 2500;
+/** Still no sound after this long (even after asking for a tap): stop, say so, and offer Try again. */
+const GIVE_UP_MS = 20000;
 
 class Problem extends Error {
   constructor(message: string, readonly retry = true) { super(message); }
@@ -219,6 +243,8 @@ interface Reply {
 }
 interface EngineView {
   phase(phase: VoicePhase): void;
+  /** The connecting step and when connecting began (null once connected); `tap` when it needs a tap on the circle. */
+  connecting(state: { step: string; tap: boolean; since: number } | null): void;
   problem(problem: { text: string; retry: boolean } | null): void;
   notice(text: string): void;
   stage(text: string): void;
@@ -271,6 +297,13 @@ class VoiceEngine {
   private deviceTimer: ReturnType<typeof setTimeout> | undefined;
   private recovering = false;
   private lastWarm: { id: string; at: number; used: boolean } | null = null;
+  /** Microphone audio blocks received (counted even before listening starts), to tell a silent capture from a working one. */
+  private frames = 0;
+  private connectSince = 0;
+  private connectStep: Step = "session";
+  private sessionReady = false;
+  /** The browser's own error name behind a connect failure (a Problem's message is ours), for the diagnostic. */
+  private connectError: string | null = null;
 
   constructor(private readonly audio: AudioContext, private readonly props: () => VoiceModeProps, private readonly view: EngineView,
     private readonly video: () => HTMLVideoElement | null, private prefs: VoicePreferences) {
@@ -294,18 +327,50 @@ class VoiceEngine {
   async start() {
     if (this.closed) return;
     this.view.problem(null);
+    this.connectSince = performance.now();
+    this.sessionReady = false;
+    this.connectError = null;
+    this.step("session");
     this.setPhase("connecting");
     if (this.audio.state === "closed") { this.fail(new Problem("Voice mode was closed. Open it again from the message box.", false)); return; }
     void this.audio.resume().catch(() => undefined);
     try {
-      await Promise.all([this.session(), this.startMic()]);
+      await Promise.all([this.session().then(id => { this.sessionReady = true; this.step(this.connectStep); return id; }), this.startMic()]);
       if (this.closed || this.phase !== "connecting") return;
+      this.diagnose("connected");
+      this.view.connecting(null);
       this.setPhase("listening");
       this.checkSound();
-    } catch (error) { this.fail(error); }
+    } catch (error) {
+      if (!this.closed && !isAbort(error)) this.diagnose("failed", error);
+      this.fail(error);
+    }
+  }
+  /** Shows what connecting is waiting for. The microphone's steps take precedence; the session shows until it's ready. */
+  private step(step: Step) {
+    this.connectStep = step;
+    if (this.closed || this.phase !== "connecting") return;
+    const shown: Step = step === "session" || (!this.sessionReady && step === "sound") ? "session" : step;
+    this.view.connecting({ step: STEPS[shown], tap: step === "tap", since: this.connectSince });
+  }
+  /**
+   * Where connecting got to, for the host's audit (voice.connect): the step, the error's name, how long it took and how this browser
+   * plays and captures sound. No audio or content. Reported on success too, so a slow iPhone shows up as well as a failed one.
+   */
+  private diagnose(outcome: "connected" | "failed" | "abandoned", error?: unknown) {
+    const standalone = window.matchMedia?.("(display-mode: standalone)").matches || Boolean((navigator as Navigator & { standalone?: boolean }).standalone);
+    const clean = (text: string | null | undefined, max: number) => (text ?? "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, max) || null;
+    const body = {
+      outcome, step: this.connectStep, error: error ? clean(this.connectError ?? (error instanceof Problem ? "Problem" : errorName(error) || "Error"), 40) : null, ms: Math.round(performance.now() - this.connectSince),
+      sampleRate: Math.round(this.audio.sampleRate) || null, audioState: clean(String(this.audio.state), 20), capture: this.capture?.kind ?? null,
+      fallback: clean(this.capture?.fallback, 40), frames: Math.min(this.frames, 1_000_000), standalone,
+      device: isPhoneLike(navigator.userAgent, navigator.platform, navigator.maxTouchPoints) ? (/iPhone|iPad|iPod|Macintosh/.test(navigator.userAgent) ? "iphone" : "phone") : "computer",
+    };
+    void this.props().api("/api/voice/diagnostic", { method: "POST", body: JSON.stringify(body), keepalive: true }).catch(() => undefined);
   }
   close() {
     if (this.closed) return;
+    if (this.phase === "connecting") this.diagnose("abandoned");
     const chatId = this.chatId;
     this.dropUtterance();
     this.interrupt(false);
@@ -452,11 +517,15 @@ class VoiceEngine {
     }
     this.stopMic();
     let stream: MediaStream;
+    this.step("permission");
     try { stream = await devices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } }); }
-    catch (error) { throw micProblem(error); }
+    catch (error) { this.connectError = errorName(error) || "Error"; throw micProblem(error); }
+    // Opening the microphone can interrupt an iPhone's sound (a route change, Bluetooth switching profile): wake it, or ask for a tap.
+    try { await this.awake(); } catch (error) { stopStream(stream); throw error; }
     let capture: Capture;
+    this.step("capture");
     try { capture = await captureFor(this.audio); }
-    catch (error) { stopStream(stream); throw new Problem(`This browser couldn't process microphone audio (${errorText(error)}).`, false); }
+    catch (error) { this.connectError = errorName(error) || "Error"; stopStream(stream); throw new Problem(`This browser couldn't process microphone audio (${errorText(error)}).`, false); }
     if (this.closed || this.phase === "paused") { stopStream(stream); return; }
     this.capture = capture;
     capture.listener = this.listen;
@@ -474,6 +543,50 @@ class VoiceEngine {
     this.inputs = await audioInputs();
     // Starting the microphone can pause playback on iPhones; it was unlocked by the opening tap, so this resumes it.
     void this.audio.resume().then(() => this.checkSound(), () => undefined);
+    await this.heard();
+  }
+  /** The sound system is running; if it doesn't start by itself, a tap on the circle (tapOrb resumes it) is asked for. */
+  private async awake() {
+    const state = () => String(this.audio.state);
+    if (state() === "running") return;
+    this.step("wake");
+    void this.audio.resume().catch(() => undefined);
+    const since = performance.now();
+    while (this.opening() && state() !== "running") {
+      const waited = performance.now() - since;
+      if (state() === "closed") throw new Problem("Voice mode was closed. Open it again from the message box.", false);
+      if (waited > GIVE_UP_MS) throw new Problem("This browser didn't turn on sound for voice chat. Tap Try again; if it keeps happening, close other apps using sound and reload.", true);
+      if (waited > 1500 && this.connectStep !== "tap") this.step("tap");
+      await wait(100, this.life.signal);
+    }
+  }
+  private async swapCapture() {
+    const old = this.capture;
+    silentWorklets.add(this.audio);
+    captures.delete(this.audio);
+    const capture = await captureFor(this.audio);
+    if (!this.source || this.capture !== old || this.closed) return;
+    if (old) { old.listener = null; this.source.disconnect(); }
+    capture.listener = this.listen;
+    this.capture = capture;
+    this.source.connect(capture.node);
+  }
+  private opening() { return !this.closed && this.phase !== "paused" && this.phase !== "error"; }
+  /** Microphone audio is arriving. If it doesn't, the sound is asleep: wake it, and failing that ask for a tap. */
+  private async heard() {
+    const before = this.frames;
+    this.step("sound");
+    const since = performance.now();
+    let nudged = false;
+    while (this.opening() && this.frames === before) {
+      const waited = performance.now() - since;
+      if (waited > GIVE_UP_MS) throw new Problem("No sound is reaching voice chat from your microphone. Check it isn't in use by another app, then tap Try again.", true);
+      if (waited > SOUND_MS / 2 && !nudged) { nudged = true; void this.audio.resume().catch(() => undefined); }
+      // Sound is running but the worklet delivers nothing: switch this page to the ScriptProcessor.
+      if (waited > SOUND_MS * 2 && String(this.audio.state) === "running" && this.capture?.kind === "audioworklet") await this.swapCapture();
+      if (waited > SOUND_MS && this.connectStep !== "tap") this.step("tap");
+      await wait(50, this.life.signal);
+    }
   }
   private stopMic() {
     this.source?.disconnect();
@@ -503,6 +616,7 @@ class VoiceEngine {
 
   // Turn-taking
   private onFrame(samples: Float32Array) {
+    this.frames++;
     if (this.closed || this.muted || !LIVE.includes(this.phase)) return;
     const now = performance.now();
     const pcm = floatToPcm16(this.resampler.process(samples));
@@ -964,6 +1078,8 @@ export function VoiceMode(props: VoiceModeProps) {
   const video = useRef<HTMLVideoElement>(null);
   const engine = useRef<VoiceEngine | null>(null);
   const [phase, setPhase] = useState<VoicePhase>("connecting");
+  const [connecting, setConnecting] = useState<{ step: string; tap: boolean; since: number } | null>(null);
+  const [waited, setWaited] = useState({ since: 0, seconds: 0 });
   const [problem, setProblem] = useState<{ text: string; retry: boolean } | null>(null);
   const [notice, setNotice] = useState("");
   const [stage, setStage] = useState("");
@@ -989,7 +1105,7 @@ export function VoiceMode(props: VoiceModeProps) {
     if (node && !node.open) node.showModal();
     orb.current?.focus();
     const view: EngineView = {
-      phase: setPhase, problem: setProblem, notice: setNotice, stage: setStage, heard: setHeard, talking: setTalking, sound: setSoundBlocked, delay: setDelay,
+      phase: setPhase, connecting: setConnecting, problem: setProblem, notice: setNotice, stage: setStage, heard: setHeard, talking: setTalking, sound: setSoundBlocked, delay: setDelay,
       spoken: (text, append) => setSpoken(previous => append ? captionTail(`${previous} ${text}`, 1200) : text),
       visual: (kind, side) => { setVisual(kind); setFacing(side); },
       level: value => orb.current?.style.setProperty("--level", value.toFixed(3)),
@@ -999,6 +1115,12 @@ export function VoiceMode(props: VoiceModeProps) {
     void instance.start();
     return () => { instance.close(); if (engine.current === instance) engine.current = null; };
   }, []);
+  useEffect(() => {
+    if (phase !== "connecting" || !connecting) return;
+    const since = connecting.since;
+    const timer = setInterval(() => setWaited({ since, seconds: Math.floor((performance.now() - since) / 1000) }), 500);
+    return () => clearInterval(timer);
+  }, [phase, connecting]);
   useEffect(() => {
     prefsRef.current = prefs;
     engine.current?.setPrefs(prefs);
@@ -1014,7 +1136,9 @@ export function VoiceMode(props: VoiceModeProps) {
   const seeing = models.find(item => item.vision);
   const voice = chooseVoice(prefs.voice, status.voices, status.defaultVoice);
   const look = phase === "listening" && muted ? "muted" : phase;
-  const statusText = phase === "connecting" ? "Connecting…"
+  const tapToStart = phase === "connecting" && Boolean(connecting?.tap);
+  const seconds = connecting && waited.since === connecting.since ? waited.seconds : 0;
+  const statusText = phase === "connecting" ? tapToStart ? "Tap to start listening" : "Connecting…"
     : phase === "listening" ? muted ? "Muted" : talking ? "Listening…" : "Listening"
     : phase === "thinking" ? `${stage.replace(/[.…\s]+$/, "") || "Thinking"}…`
     : phase === "speaking" ? "Speaking"
@@ -1024,10 +1148,11 @@ export function VoiceMode(props: VoiceModeProps) {
   const hint = phase === "listening" ? muted ? "Unmute to talk." : talking ? "Pause when you're done, or tap the circle to send now." : "Talk naturally, in English, Hindi or both."
     : phase === "speaking" ? "Talk or tap the circle to interrupt."
     : phase === "thinking" ? "Tap the circle to cancel."
-    : phase === "reconnecting" ? "Waiting for the connection to Model Chat. Your answer is saved in the chat." : "";
-  const orbLabel = phase === "paused" ? "Continue voice chat" : phase === "error" ? "Try again" : phase === "reconnecting" ? "Reconnect now"
+    : phase === "reconnecting" ? "Waiting for the connection to Model Chat. Your answer is saved in the chat."
+    : phase === "connecting" && connecting ? `${connecting.step}${seconds ? ` ·\u00a0${seconds}\u00a0s` : ""}` : "";
+  const orbLabel = tapToStart ? "Start listening" : phase === "paused" ? "Continue voice chat" : phase === "error" ? "Try again" : phase === "reconnecting" ? "Reconnect now"
     : phase === "thinking" || phase === "speaking" ? "Interrupt the answer" : talking ? "Send what I said now" : "Voice chat";
-  const orbIcon = look === "muted" ? <MicOff size={28} /> : look === "paused" ? <Mic size={28} /> : look === "error" ? <RefreshCw size={28} />
+  const orbIcon = look === "muted" ? <MicOff size={28} /> : look === "paused" || tapToStart ? <Mic size={28} /> : look === "error" ? <RefreshCw size={28} />
     : look === "connecting" || look === "reconnecting" ? <LoaderCircle className="spin" size={28} /> : null;
   const update = (change: Partial<VoicePreferences>) => {
     setPrefs(previous => ({ ...previous, ...change }));

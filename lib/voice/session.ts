@@ -242,7 +242,7 @@ export function activeVoiceSessions() { return sessions.size; }
 /** Loads the speech workers (if they aren't loaded) without waiting: at server start, when the app opens and when voice mode opens. */
 export function warmInBackground() {
   if (!voiceAvailability().available) return;
-  void warmVoice(activeVoiceSessions).catch(error => console.error("[model-chat] Voice workers didn't start:", error instanceof Error ? error.message : "Unknown"));
+  void warmVoice().catch(error => console.error("[model-chat] Voice workers didn't start:", error instanceof Error ? error.message : "Unknown"));
 }
 function sweepSessions() {
   for (const session of sessions.values()) if (Date.now() - session.lastUsed > SESSION_IDLE_MS) closeVoiceSession(session.id);
