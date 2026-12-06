@@ -17,6 +17,10 @@ import { UploadStore, fileContextExcerpt, fileTextPage } from "../lib/upload-sto
 import { FileJobQueue } from "../lib/file-jobs";
 import { buildPrompt } from "../lib/context";
 import { ZIP_LIMITS } from "../lib/zip-upload";
+import { makeWorkFolder, removeWorkFolder, sweepWorkFolders } from "../lib/work-folders";
+import { spawn } from "node:child_process";
+import { utimesSync } from "node:fs";
+import os from "node:os";
 import { docx, pdf, xlsx } from "./fixtures";
 
 function fixture() {
@@ -452,4 +456,33 @@ test("ZIP uploads: entries larger than they claim, too much expanded data and da
     assert.equal(uploads.job(broken)?.status, "failed");
     assert.match(uploads.job(broken)?.error ?? "", /isn't a valid ZIP archive/);
   } finally { ZIP_LIMITS.bytes = limit; await queue.stop(); db.close(); }
+});
+
+test("the startup sweep removes processing folders no running process owns, and keeps every other one", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "model-chat-sweep-"));
+  const ended = spawnSync(process.execPath, ["-e", ""]).pid!;
+  const alive = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+  try {
+    const folder = (name: string, owner?: number, old = true) => {
+      const directory = path.join(root, name);
+      mkdirSync(directory);
+      writeFileSync(path.join(directory, "original.jpg"), "x");
+      if (owner !== undefined) writeFileSync(path.join(directory, ".owner"), JSON.stringify({ pid: owner }));
+      if (old) utimesSync(directory, new Date(Date.now() - 3600_000), new Date(Date.now() - 3600_000));
+    };
+    folder("job-ended", ended);
+    folder("media-other-process", alive.pid!);
+    folder("read-legacy");
+    folder("job-just-made", undefined, false);
+    folder("job-this-process-finished", process.pid);
+    folder("not-a-work-folder");
+    assert.deepEqual(sweepWorkFolders(root).sort(), ["job-ended", "job-this-process-finished", "read-legacy"]);
+    assert.deepEqual(readdirSync(root).sort(), ["job-just-made", "media-other-process", "not-a-work-folder"]);
+    // A folder this process is working in is kept until its work removes it.
+    const working = await makeWorkFolder("job-");
+    assert.equal(sweepWorkFolders().includes(path.basename(working)), false);
+    assert.ok(existsSync(working));
+    await removeWorkFolder(working);
+    assert.equal(existsSync(working), false);
+  } finally { alive.kill(); await rm(root, { recursive: true, force: true }); }
 });

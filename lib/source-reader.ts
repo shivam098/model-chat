@@ -1,11 +1,11 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { dataDirectory } from "./config";
 import { AppError } from "./errors";
 import { extractDocumentFile } from "./file-jobs";
 import { htmlToText } from "./html-text.mjs";
 import { PageReadError, fetchResource, resourceText, type FetchedResource, type ReaderOptions } from "./page-reader";
 import { renderAvailable, renderPage } from "./browser/render";
+import { makeWorkFolder, removeWorkFolder } from "./work-folders";
 
 /**
  * Reads a source for a reply: a web page, a PDF, or a research paper by its link, DOI, arXiv ID or PMC ID. Everything is fetched
@@ -96,9 +96,7 @@ const looksScripted = (html: string, text: string) => text.length < SOURCE_LIMIT
   && (/enable javascript|requires javascript|javascript is (disabled|required)|loading\.\.\./i.test(text) || /<script\b[^>]*\bsrc=|__NEXT_DATA__|ng-version|data-reactroot|id=["'](root|app|__next|__nuxt)["']/i.test(html));
 
 async function defaultPdfText(bytes: Buffer, signal?: AbortSignal) {
-  const root = path.join(dataDirectory, "processing");
-  await mkdir(root, { recursive: true, mode: 0o700 });
-  const directory = await mkdtemp(path.join(root, "read-"));
+  const directory = await makeWorkFolder("read-");
   try {
     const input = path.join(directory, "source.pdf"), output = path.join(directory, "text.txt");
     await writeFile(input, bytes, { flag: "wx", mode: 0o600 });
@@ -111,7 +109,7 @@ async function defaultPdfText(bytes: Buffer, signal?: AbortSignal) {
   } catch (error) {
     if (error instanceof AppError) throw new PageReadError(`The PDF couldn't be read: ${error.message}`);
     throw error;
-  } finally { await rm(directory, { recursive: true, force: true }); }
+  } finally { await removeWorkFolder(directory); }
 }
 
 /** One source read: the address's text, with notes for the model. */

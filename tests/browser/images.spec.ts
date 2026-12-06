@@ -1,6 +1,6 @@
 import { test, expect, type Page } from "@playwright/test";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
@@ -9,6 +9,11 @@ import { Store } from "../../lib/store";
 import { AccessService } from "../../lib/access";
 import { UploadStore } from "../../lib/upload-store";
 import { detectOutput } from "../../lib/code-tool";
+
+/** Coding-mode project folders a test made in the system temp folder, removed after each test whether it passed or not. */
+const projects: string[] = [];
+const tempProject = (prefix: string) => { const folder = mkdtempSync(path.join(os.tmpdir(), prefix)); projects.push(folder); return folder; };
+test.afterEach(() => { for (const folder of projects.splice(0)) rmSync(folder, { recursive: true, force: true, maxRetries: 5 }); });
 
 // Images the model produced appear in the conversation like ChatGPT (large, full screen on click or tap, a download button),
 // in chat and in coding mode, on desktop and mobile; no model calls. Set IMAGE_SCREENS_DIR to also save screenshots.
@@ -136,7 +141,7 @@ test("generated images show in the conversation with a full-screen view and down
   await phone.close();
 
   // Coding mode: images a command made in the project, an image file the model wrote, and an older Simulator screenshot card.
-  const project = mkdtempSync(path.join(os.tmpdir(), "model-chat-images-code-"));
+  const project = tempProject("model-chat-images-code-");
   mkdirSync(path.join(project, "out"), { recursive: true });
   mkdirSync(path.join(project, ".modelchat", "screenshots"), { recursive: true });
   writeFileSync(path.join(project, "out", "chart.png"), await sharp(chart("#ffffff", "#d0453b")).png().toBuffer());

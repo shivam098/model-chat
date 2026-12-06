@@ -1,10 +1,9 @@
 import { createReadStream } from "node:fs";
-import { mkdir, mkdtemp, open, rm, stat } from "node:fs/promises";
+import { open, stat } from "node:fs/promises";
 import path from "node:path";
 import { Worker } from "node:worker_threads";
 import { z } from "zod";
 import { randomUUID } from "node:crypto";
-import { dataDirectory } from "./config";
 import { AppError } from "./errors";
 import { isMediaExtension } from "./contracts";
 import { processMediaFile, type MediaFrame } from "./media";
@@ -12,6 +11,7 @@ import type { Store } from "./store";
 import { UploadStore, type FileJob } from "./upload-store";
 import { requireDiskCapacity } from "./upload-io";
 import { readZip } from "./zip-upload";
+import { makeWorkFolder, removeWorkFolder, sweepWorkFolders } from "./work-folders";
 
 interface ProcessedFile { textPath: string; notes: string; mimeType: string; frames?: (MediaFrame & { label?: string })[]; image?: Buffer; listing?: string }
 /** Recordings are transcribed one at a time, whether uploaded on their own or inside a ZIP. */
@@ -86,6 +86,9 @@ export class FileJobQueue {
   start() {
     if (this.timer) return;
     this.uploads.recover();
+    // Work folders left by a process that stopped mid-job (a restart); folders another running process uses are kept.
+    const removed = sweepWorkFolders();
+    if (removed.length) console.log(`[model-chat] Removed ${removed.length} leftover processing folder${removed.length === 1 ? "" : "s"}.`);
     this.timer = setInterval(() => this.tick(), 1000);
     this.timer.unref();
     this.tick();
@@ -121,7 +124,6 @@ export class FileJobQueue {
     return { textPath: result.textPath, notes: result.notes, mimeType: "application/zip", frames: result.frames, listing: result.listing };
   }
   private async process(job: FileJob, signal: AbortSignal) {
-    const root = path.join(dataDirectory, "processing");
     let directory: string | undefined;
     const check = () => { signal.throwIfAborted(); this.uploads.check(job); };
     let lastProgress = 0;
@@ -130,8 +132,7 @@ export class FileJobQueue {
       if (Date.now() - lastProgress > 350) { this.uploads.progress(job, stage, fraction); lastProgress = Date.now(); }
     };
     try {
-      await mkdir(root, { recursive: true, mode: 0o700 });
-      directory = await mkdtemp(path.join(root, "job-"));
+      directory = await makeWorkFolder("job-");
       check();
       const size = (this.store.db.prepare("SELECT size FROM app_file WHERE id=?").get(job.fileId) as { size: number }).size;
       await requireDiskCapacity(size);
@@ -187,7 +188,7 @@ export class FileJobQueue {
     } catch (error) {
       const message = error instanceof AppError ? error.message : signal.aborted ? "Processing was interrupted." : "This file could not be processed. The original upload is retained; retry or download it.";
       this.uploads.fail(job, message, this.stopped, error instanceof AppError && error.status === 403);
-    } finally { if (directory) await rm(directory, { recursive: true, force: true }); }
+    } finally { if (directory) await removeWorkFolder(directory); }
   }
 }
 

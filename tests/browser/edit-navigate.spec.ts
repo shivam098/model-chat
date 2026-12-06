@@ -1,11 +1,16 @@
 import { test, expect, type APIRequestContext, type Page } from "@playwright/test";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { Store } from "../../lib/store";
 import { AccessService } from "../../lib/access";
+
+/** Coding-mode project folders a test made in the system temp folder, removed after each test whether it passed or not. */
+const projects: string[] = [];
+const tempProject = (prefix: string) => { const folder = mkdtempSync(path.join(os.tmpdir(), prefix)); projects.push(folder); return folder; };
+test.afterEach(() => { for (const folder of projects.splice(0)) rmSync(folder, { recursive: true, force: true, maxRetries: 5 }); });
 
 // Editing sent messages (versions and branches), finding your way around a long thread, and the "summarised" note, without model calls.
 // Set EDIT_SCREENS_DIR to also save desktop and mobile screenshots.
@@ -169,7 +174,7 @@ test("edit a sent message, switch versions, navigate a long thread and see the s
   await phone.close();
 
   // Coding chats: the edit box says plainly that file changes aren't rolled back.
-  const project = mkdtempSync(path.join(os.tmpdir(), "model-chat-edit-code-"));
+  const project = tempProject("model-chat-edit-code-");
   const codeChat = withStore(store => {
     new AccessService(store).setRoleLocally(owner.email, "superuser");
     const chat = store.createChat(owner.id, { projectPath: project });

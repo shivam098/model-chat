@@ -1,12 +1,13 @@
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { dataDirectory } from "./config";
 import { AppError } from "./errors";
 import { LIMITS, isMediaExtension } from "./contracts";
 import { runtimeEnvironment } from "./runtime-env.mjs";
+import { makeWorkFolder, removeWorkFolder } from "./work-folders";
 
 export interface MediaFrame { seconds: number; mimeType: "image/jpeg"; bytes: Buffer }
 export interface ProcessingProgress { stage: string; fraction: number }
@@ -101,13 +102,11 @@ export async function processMediaFile(extension: string, input: string, directo
 export async function processMedia(extension: string, bytes: Buffer, signal: AbortSignal, authorize: () => void) {
   if (!isMediaExtension(extension)) throw new AppError(400, "Unsupported media format.");
   if (!bytes.length) throw new AppError(400, "The file is empty.");
-  const root = path.join(dataDirectory, "processing");
-  await mkdir(root, { recursive: true, mode: 0o700 });
-  const directory = await mkdtemp(path.join(root, "media-"));
+  const directory = await makeWorkFolder("media-");
   try {
     const input = path.join(directory, `input.${extension}`);
     await writeFile(input, bytes, { flag: "wx", mode: 0o600 });
     const result = await processMediaFile(extension, input, directory, signal, authorize, () => {});
     return { ...result, text: await readFile(result.textPath, "utf8") };
-  } finally { await rm(directory, { recursive: true, force: true }); }
+  } finally { await removeWorkFolder(directory); }
 }
