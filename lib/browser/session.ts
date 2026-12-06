@@ -61,7 +61,27 @@ function seedProfile(profile: string) {
 }
 /** The user agent Brave sends in a normal window (headless mode would add "Headless"); automation itself stays visible to sites. */
 const agents = new Map<string, string | undefined>();
-function userAgent(executable: string) {
+/**
+ * Keep Brave's popup blocker, Shields list updates and phishing protection, and leave out Playwright's --enable-unsafe-swiftshader:
+ * without a GPU, WebGL uses Windows' own software renderer (WARP) instead. Shared with the page renderer (render.ts).
+ */
+export const BRAVE_IGNORED_DEFAULTS = ["--disable-popup-blocking", "--disable-component-update", "--disable-client-side-phishing-detection", "--enable-unsafe-swiftshader"];
+/** Brave's command line: every connection leaves through the filtering proxy on `proxyPort`. Shared with the page renderer. */
+export function braveArgs(proxyPort: number) {
+  return [
+    "--no-first-run", "--no-default-browser-check", "--disable-default-apps", "--mute-audio",
+    `--proxy-server=http://127.0.0.1:${proxyPort}`,
+    // Loopback goes through the proxy too (where it is refused), and the browser itself resolves no names: everything leaves through the proxy.
+    "--proxy-bypass-list=<-loopback>",
+    "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
+    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+    "--disable-quic",
+    // No Windows integrated sign-in (Kerberos/NTLM) to any site.
+    "--auth-server-allowlist=none.invalid", "--auth-negotiate-delegate-allowlist=none.invalid",
+    "--disable-features=BraveRewards,AIChat,AIRewriter,BraveVPN,BraveNews,BraveWalletSolana,BraveWalletBitcoin,NativeBraveWallet,BraveSync,Translate,MediaRouter",
+  ];
+}
+export function userAgent(executable: string) {
   if (agents.has(executable)) return agents.get(executable);
   let major = "";
   if (process.platform === "win32") {
@@ -135,21 +155,8 @@ export class BrowserSession {
         timeout: 60_000,
         // Playwright launches Chromium with --no-sandbox unless this is set: pages always run inside Brave's sandbox here.
         chromiumSandbox: true,
-        // Keep Brave's popup blocker, Shields list updates and phishing protection, and leave out Playwright's
-        // --enable-unsafe-swiftshader: without a GPU, WebGL uses Windows' own software renderer (WARP) instead.
-        ignoreDefaultArgs: ["--disable-popup-blocking", "--disable-component-update", "--disable-client-side-phishing-detection", "--enable-unsafe-swiftshader"],
-        args: [
-          "--no-first-run", "--no-default-browser-check", "--disable-default-apps", "--mute-audio",
-          `--proxy-server=http://127.0.0.1:${this.proxy.port}`,
-          // Loopback goes through the proxy too (where it is refused), and the browser itself resolves no names: everything leaves through the proxy.
-          "--proxy-bypass-list=<-loopback>",
-          "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
-          "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-          "--disable-quic",
-          // No Windows integrated sign-in (Kerberos/NTLM) to any site.
-          "--auth-server-allowlist=none.invalid", "--auth-negotiate-delegate-allowlist=none.invalid",
-          "--disable-features=BraveRewards,AIChat,AIRewriter,BraveVPN,BraveNews,BraveWalletSolana,BraveWalletBitcoin,NativeBraveWallet,BraveSync,Translate,MediaRouter",
-        ],
+        ignoreDefaultArgs: BRAVE_IGNORED_DEFAULTS,
+        args: braveArgs(this.proxy.port),
       });
     } catch (error) {
       await this.proxy.close();

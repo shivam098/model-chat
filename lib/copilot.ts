@@ -245,7 +245,8 @@ export function safeSessionConfig(model: string, directory: string, sessionId: s
     workingDirectory: directory,
     configDirectory: copilotHome,
     streaming: true,
-    systemMessage: { mode: "replace", content: systemInstruction(tools.length ? toolInstruction : undefined, webSearch, extra.pageReader,
+    // The page reader (deep research's, or the chat's read_page tool) changes what the instruction says about opening pages.
+    systemMessage: { mode: "replace", content: systemInstruction(tools.length ? toolInstruction : undefined, webSearch, extra.pageReader || tools.some(tool => tool.name === "read_page"),
       images ? imageInstruction(tools.some(tool => tool.name === "run_python")) : extra.images === "unavailable" ? IMAGES_UNAVAILABLE : undefined,
       tools.some(tool => tool.name.startsWith("browser_"))) + (extra.style ? `\n${extra.style}` : "") },
     onPermissionRequest: request => (request.kind === "custom-tool" && allowed.has(request.toolName))

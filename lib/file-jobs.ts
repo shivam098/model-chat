@@ -21,7 +21,8 @@ function oneRecordingAtATime<T>(work: () => Promise<T>): Promise<T> {
   mediaTail = run.catch(() => undefined);
   return run;
 }
-async function documentFile(input: string, output: string, extension: string, signal: AbortSignal, check: () => void, progress: (stage: string, fraction: number) => void): Promise<ProcessedFile> {
+/** Reads a document, text file, web page or image into text with the isolated parser (also used for PDFs read from the web). */
+export async function extractDocumentFile(input: string, output: string, extension: string, signal: AbortSignal, check: () => void, progress: (stage: string, fraction: number) => void): Promise<ProcessedFile> {
   if (["txt", "md", "csv", "json", "log", "yaml", "yml", "xml"].includes(extension)) {
     const size = (await stat(input)).size;
     const target = await open(output, "wx", 0o600);
@@ -114,7 +115,7 @@ export class FileJobQueue {
   /** A ZIP: each supported file inside is read as a separate upload would be (see lib/zip-upload.ts). */
   private async zip(input: string, directory: string, signal: AbortSignal, check: () => void, progress: (stage: string, fraction: number) => void): Promise<ProcessedFile> {
     const result = await readZip(input, directory, signal, check, (stage, fraction) => progress(stage, 0.05 + fraction * 0.85), {
-      document: (file, output, extension, step) => documentFile(file, output, extension, signal, check, (stage, fraction) => step(stage, fraction / 0.8)),
+      document: (file, output, extension, step) => extractDocumentFile(file, output, extension, signal, check, (stage, fraction) => step(stage, fraction / 0.8)),
       media: (extension, file, folder, step) => oneRecordingAtATime(() => processMediaFile(extension, file, folder, signal, check, value => step(value.stage, value.fraction))),
     });
     return { textPath: result.textPath, notes: result.notes, mimeType: "application/zip", frames: result.frames, listing: result.listing };
@@ -149,7 +150,7 @@ export class FileJobQueue {
         ? await oneRecordingAtATime(() => processMediaFile(job.extension, input, work, signal, check, value => progress(value.stage, value.fraction)))
         : job.extension === "zip"
           ? await this.zip(input, work, signal, check, progress)
-          : await documentFile(input, output, job.extension, signal, check, progress);
+          : await extractDocumentFile(input, output, job.extension, signal, check, progress);
       check();
       const textSize = (await stat(processed.textPath)).size;
       const decoder = new TextDecoder("utf-8", { fatal: true });

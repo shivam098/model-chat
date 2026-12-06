@@ -1,6 +1,7 @@
 import type { Tool } from "@github/copilot-sdk";
 import type { PreparedSession, ReplyInput } from "./copilot";
 import type { ImageAccess } from "./image-tool";
+import type { SourceLog } from "./reader-tools";
 import type { ThinkingLevel } from "./thinking";
 
 /** Everything that fixes a reply's Copilot session, worked out before the reply so that its session can start early (voice mode, typing). */
@@ -8,6 +9,8 @@ export interface ReplyPlan {
   web: boolean; imageGeneration?: ImageAccess; tools: Tool[]; toolInstruction?: string; reasoningEffort?: ThinkingLevel;
   /** Extra system instruction (voice mode's spoken style). */
   style?: string;
+  /** Sources the plan's reader tools read, listed with the reply's web sources (web-enabled plans). */
+  sources?: SourceLog;
   /** Points the plan's tools at the reply that runs them (they exist before it does). */
   bind(input: ReplyInput): void;
 }

@@ -98,7 +98,8 @@ function decodeBody(stream: Readable, encoding: string | undefined): Readable {
   return stream;
 }
 
-async function fetchOnce(url: URL, options: Required<Pick<ReaderOptions, "resolve" | "allow">> & { recheck: (address: string, port: number) => boolean; signal: AbortSignal }) {
+const megabytes = (bytes: number) => `${Math.round(bytes / 1024 / 1024)} MB`;
+async function fetchOnce(url: URL, options: Required<Pick<ReaderOptions, "resolve" | "allow">> & { recheck: (address: string, port: number) => boolean; signal: AbortSignal; maxBytes: number; accept: string }) {
   if (url.protocol !== "http:" && url.protocol !== "https:") throw new PageReadError("Only http and https pages can be read.");
   if (url.username || url.password) throw new PageReadError("Links with embedded sign-in details aren't opened.");
   const port = Number(url.port) || (url.protocol === "https:" ? 443 : 80);
@@ -114,18 +115,18 @@ async function fetchOnce(url: URL, options: Required<Pick<ReaderOptions, "resolv
   return await new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: Buffer }>((resolve, reject) => {
     const request = transport.request(url, {
       method: "GET", agent: false, signal: options.signal, lookup: lookup as never,
-      headers: { "User-Agent": USER_AGENT, Accept: "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5", "Accept-Encoding": "gzip, deflate, br", "Accept-Language": "en;q=0.9" },
+      headers: { "User-Agent": USER_AGENT, Accept: options.accept, "Accept-Encoding": "gzip, deflate, br", "Accept-Language": "en;q=0.9" },
     }, response => {
       const status = response.statusCode || 0;
       if (status >= 300 && status < 400) { response.resume(); resolve({ status, headers: response.headers, body: Buffer.alloc(0) }); return; }
       const declared = Number(response.headers["content-length"] || 0);
-      if (declared > PAGE_LIMITS.bytes) { response.destroy(); reject(new PageReadError("The page is larger than the 4 MB reading limit.")); return; }
+      if (declared > options.maxBytes) { response.destroy(); reject(new PageReadError(`The page is larger than the ${megabytes(options.maxBytes)} reading limit.`)); return; }
       const chunks: Buffer[] = [];
       let total = 0;
       const body = decodeBody(response, response.headers["content-encoding"] as string | undefined);
       body.on("data", (chunk: Buffer) => {
         total += chunk.length;
-        if (total > PAGE_LIMITS.bytes) { body.destroy(); response.destroy(); reject(new PageReadError("The page is larger than the 4 MB reading limit.")); return; }
+        if (total > options.maxBytes) { body.destroy(); response.destroy(); reject(new PageReadError(`The page is larger than the ${megabytes(options.maxBytes)} reading limit.`)); return; }
         chunks.push(chunk);
       });
       body.on("end", () => resolve({ status, headers: response.headers, body: Buffer.concat(chunks) }));
@@ -143,7 +144,7 @@ async function fetchOnce(url: URL, options: Required<Pick<ReaderOptions, "resolv
     });
     request.on("error", error => {
       if (error instanceof PageReadError) return reject(error);
-      if (options.signal.aborted) return reject(new PageReadError((options.signal.reason as Error | undefined)?.name === "TimeoutError" ? "Reading the page took longer than 20 seconds." : "Reading the page was cancelled."));
+      if (options.signal.aborted) return reject(new PageReadError((options.signal.reason as Error | undefined)?.name === "TimeoutError" ? "Reading the page took too long." : "Reading the page was cancelled."));
       const code = (error as NodeJS.ErrnoException).code || "";
       if (/ECONNRESET|ECONNREFUSED|EPIPE|EACCES|ENETUNREACH|EHOSTUNREACH/.test(code)) reject(new PageReadError(`${host} refused the connection or it was blocked (for example by Windows network protection).`));
       else if (/CERT|SSL|TLS/i.test(code) || /certificate/i.test(error.message)) reject(new PageReadError(`${host} has an invalid HTTPS certificate.`));
@@ -160,8 +161,13 @@ function charsetOf(contentType: string, head: Buffer) {
   try { return new TextDecoder(declared || "utf-8"); } catch { return new TextDecoder("utf-8"); }
 }
 
-/** Reads one public page and returns its readable text (at most 14,000 characters). */
-export async function readPage(address: string, options: ReaderOptions = {}): Promise<PageResult> {
+export interface FetchOptions extends ReaderOptions { maxBytes?: number; accept?: string }
+export interface FetchedResource { url: string; status: number; contentType: string; body: Buffer }
+/**
+ * Fetches one public address through the network guard, following up to five redirects (each checked again), and returns its bytes
+ * (at most `maxBytes`, 4 MB by default). HTTP errors are returned with their status rather than thrown.
+ */
+export async function fetchResource(address: string, options: FetchOptions = {}): Promise<FetchedResource> {
   let url: URL;
   try { url = new URL(address.trim()); } catch { throw new PageReadError("That isn't a valid web address."); }
   const signal = AbortSignal.any([AbortSignal.timeout(options.timeoutMs ?? PAGE_LIMITS.timeoutMs), ...(options.signal ? [options.signal] : [])]);
@@ -170,7 +176,8 @@ export async function readPage(address: string, options: ReaderOptions = {}): Pr
   await guard?.loadNetworkTable();
   // The socket re-check is synchronous: it uses the decisions the (awaited) lookup check just made.
   const config = {
-    resolve: options.resolve ?? systemResolve, signal,
+    resolve: options.resolve ?? systemResolve, signal, maxBytes: options.maxBytes ?? PAGE_LIMITS.bytes,
+    accept: options.accept ?? "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5",
     allow: options.allow ?? ((ip: string) => guard!.checkDestination(ip)),
     recheck: options.allow ? (ip: string, port: number) => options.allow!(ip, port) === true : (ip: string) => guard!.allowedDestination(ip),
   };
@@ -183,14 +190,29 @@ export async function readPage(address: string, options: ReaderOptions = {}): Pr
       try { url = new URL(location, url); } catch { throw new PageReadError("The page redirected to an invalid address."); }
       continue;
     }
-    if (response.status >= 400) throw new PageReadError(`${url.hostname} answered HTTP ${response.status}.`);
-    const contentType = String(response.headers["content-type"] || "").toLowerCase();
-    const decoded = charsetOf(contentType, response.body).decode(response.body);
-    let title = "", text = "";
-    if (/html|xhtml/.test(contentType) || (!contentType && /<html|<body/i.test(decoded.slice(0, 2048)))) ({ title, text } = htmlToText(decoded));
-    else if (/^text\/|json|xml|javascript|csv|markdown/.test(contentType)) text = decoded.replace(/\r\n/g, "\n").trim();
-    else throw new PageReadError(`This link is a ${contentType.split(";")[0] || "file"} rather than a readable web page (PDFs and other documents aren't read).`);
-    if (!text) throw new PageReadError("The page has no readable text (it may need JavaScript to show its content).");
-    return { url: url.toString(), title: title || url.hostname, text: text.slice(0, PAGE_LIMITS.characters), contentType: contentType.split(";")[0], truncated: text.length > PAGE_LIMITS.characters };
+    return { url: url.toString(), status: response.status, contentType: String(response.headers["content-type"] || "").toLowerCase(), body: response.body };
   }
+}
+/** The readable text of fetched HTML or text, or null for other content (a PDF, an image). */
+export function resourceText(resource: FetchedResource): { title: string; text: string; links: { text: string; url: string }[]; html: boolean } | null {
+  const { contentType, body } = resource;
+  const decoded = charsetOf(contentType, body).decode(body);
+  if (/html|xhtml/.test(contentType) || (!contentType && /<html|<body/i.test(decoded.slice(0, 2048)))) {
+    const page = htmlToText(decoded, { base: resource.url });
+    return { title: page.title, text: page.text, links: page.links, html: true };
+  }
+  if (/^text\/|json|xml|javascript|csv|markdown/.test(contentType)) return { title: "", text: decoded.replace(/\r\n/g, "\n").trim(), links: [], html: false };
+  return null;
+}
+
+/** Reads one public page and returns its readable text (at most 14,000 characters). */
+export async function readPage(address: string, options: ReaderOptions = {}): Promise<PageResult> {
+  const resource = await fetchResource(address, options);
+  const url = new URL(resource.url);
+  if (resource.status >= 400) throw new PageReadError(`${url.hostname} answered HTTP ${resource.status}.`);
+  const page = resourceText(resource);
+  if (!page) throw new PageReadError(`This link is a ${resource.contentType.split(";")[0] || "file"} rather than a readable web page (PDFs and other documents aren't read).`);
+  const { title, text } = page;
+  if (!text) throw new PageReadError("The page has no readable text (it may need JavaScript to show its content).");
+  return { url: resource.url, title: title || url.hostname, text: text.slice(0, PAGE_LIMITS.characters), contentType: resource.contentType.split(";")[0], truncated: text.length > PAGE_LIMITS.characters };
 }

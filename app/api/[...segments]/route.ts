@@ -17,6 +17,7 @@ import { INSTALL_BRAVE } from "@/lib/browser/brave";
 import { prepareImageTurn } from "@/lib/image-turn";
 import { chooseSummaryModel } from "@/lib/condense";
 import { codeToolInstruction, createCodeTool, previewMatches } from "@/lib/code-tool";
+import { SourceLog, createReaderTools, readerInstruction } from "@/lib/reader-tools";
 import { sandboxConfig, sandboxStatus } from "@/lib/sandbox";
 import { webSearchStatus } from "@/lib/web-search";
 import { beginResearch, cancelResearch, researchAllowed, startResearch } from "@/lib/research";
@@ -249,22 +250,29 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
           const { plan, prepared } = planned;
           plan.bind(input);
           // A session started early that this reply didn't take (its configuration differed) is closed with it.
-          try { await turn.runner({ ...input, tools: plan.tools.length ? plan.tools : undefined, toolInstruction: plan.toolInstruction, style: plan.style, prepared }); }
+          try { await turn.runner({ ...input, onWeb: plan.sources ? plan.sources.wrap(input.onWeb) : input.onWeb, tools: plan.tools.length ? plan.tools : undefined, toolInstruction: plan.toolInstruction, style: plan.style, prepared }); }
           finally { if (prepared && !prepared.claimed()) void prepared.close(); }
           return;
         }
         const browserTools = input.tools ?? [];
+        // Chats with web search also read sources in full (pages, PDFs, papers); reads are listed with the reply's web sources.
+        const sources = new SourceLog();
+        const readerTools = input.webSearch ? createReaderTools({
+          signal: input.signal, authorize: () => { guard.check(ctx); }, onProgress: input.onProgress, onActivity: input.onActivity,
+          onSource: source => sources.add(source), audit: (action, outcome, reason) => guard.record(ctx, action, chatId, outcome, reason, true),
+        }) : [];
         const tools = [...(sandbox ? [createCodeTool({
           store, access: ctx, chatId, assistantMessageId: input.assistantMessageId!, signal: input.signal,
           authorize: () => { guard.check(ctx); }, onProgress: input.onProgress, onActivity: input.onActivity, onAttachments: input.onAttachments,
           audit: (action, objectId, outcome, reason) => guard.record(ctx, action, objectId, outcome, reason, true),
-        })] : []), ...browserTools];
+        })] : []), ...browserTools, ...readerTools];
         const instruction = [
           sandbox ? codeToolInstruction(sandbox, Boolean(input.webSearch), input.imageGeneration === "available", browserTools.length > 0) : undefined,
           browserTools.length ? browserInstruction() : undefined,
-          !sandbox && browserTools.length ? "You have no other tools apart from those described here, no file access and no shell." : undefined,
+          readerTools.length ? readerInstruction() : undefined,
+          !sandbox && (browserTools.length || readerTools.length) ? "You have no other tools apart from those described here, no file access and no shell." : undefined,
         ].filter(Boolean).join("\n");
-        return turn.runner({ ...input, tools: tools.length ? tools : undefined, toolInstruction: instruction || undefined });
+        return turn.runner({ ...input, onWeb: sources.wrap(input.onWeb), tools: tools.length ? tools : undefined, toolInstruction: instruction || undefined });
       };
       const imaging: ReplyRunner = !imageGeneration ? base : input => {
         let made = 0;
@@ -335,14 +343,24 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
       const sandbox = sandboxConfig();
       const bound: { input?: ReplyInput } = {};
       const reply = () => { if (!bound.input) throw new AppError(409, "This voice turn hasn't started."); return bound.input; };
-      const tools = sandbox ? [afterAcceptance(createCodeTool({
+      const sources = web ? new SourceLog() : undefined;
+      const reader = web ? createReaderTools({
+        get signal() { return reply().signal; }, authorize: () => { guard.check(ctx); }, onProgress: stage => bound.input?.onProgress?.(stage),
+        onActivity: () => bound.input?.onActivity?.(), onSource: source => sources?.add(source),
+        audit: (action, outcome, reason) => guard.record(ctx, action, chatId, outcome, reason, true),
+      }).map(tool => afterAcceptance(tool, reply)) : [];
+      const tools = [...(sandbox ? [afterAcceptance(createCodeTool({
         store, access: ctx, chatId, get assistantMessageId() { return reply().assistantMessageId!; }, get signal() { return reply().signal; },
         authorize: () => { guard.check(ctx); }, onProgress: stage => bound.input?.onProgress?.(stage), onActivity: () => bound.input?.onActivity?.(),
         onAttachments: () => bound.input?.onAttachments?.(), audit: (action, objectId, outcome, reason) => guard.record(ctx, action, objectId, outcome, reason, true),
-      }), reply)] : [];
+      }), reply)] : []), ...reader];
+      const toolInstruction = [
+        sandbox ? codeToolInstruction(sandbox, web, imageGeneration === "available", false) : undefined,
+        reader.length ? readerInstruction() : undefined,
+        !sandbox && reader.length ? "You have no other tools apart from those described here, no file access and no shell." : undefined,
+      ].filter(Boolean).join("\n") || undefined;
       return {
-        web, imageGeneration, tools, style,
-        toolInstruction: sandbox ? codeToolInstruction(sandbox, web, imageGeneration === "available", false) : undefined,
+        web, imageGeneration, tools, style, sources, toolInstruction,
         reasoningEffort: replyReasoningEffort(model, thinking), bind: input => { bound.input = input; },
       };
     };
