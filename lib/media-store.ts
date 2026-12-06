@@ -18,6 +18,12 @@ export const MEDIA_MISSING = "This file is missing from the media folder. Put it
 const READ_BYTES = 4 * 1024 * 1024;
 const INCOMING = ".incoming";
 const DELETED = "Deleted chats";
+/**
+ * Files found with no chat or account record (for example left by processing a restart interrupted), kept at the top of the media
+ * folder for the owner to look at or delete. Account folders are named after an email, so none can have this name. Rescans never
+ * link a file to anything in it.
+ */
+export const RECOVERED = "Recovered files";
 const RESERVED = /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(\.|$)/i;
 
 export function installMediaSchema(db: Database.Database) {
@@ -431,7 +437,7 @@ ${body}
         if (!entry.isFile()) continue;
         const full = path.join(entry.parentPath, entry.name);
         const relative = this.relative(full);
-        if (!relative.includes("/") || relative.startsWith(`${INCOMING}/`)) continue;
+        if (!relative.includes("/") || relative.startsWith(`${INCOMING}/`) || relative.toLowerCase().startsWith(`${RECOVERED.toLowerCase()}/`)) continue;
         try {
           if (!sizes.has((await stat(full)).size)) continue;
           const sha256 = await hashFile(full);

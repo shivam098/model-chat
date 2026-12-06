@@ -10,7 +10,7 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { Store, generatedFileSummary } from "../lib/store";
-import { mediaDay } from "../lib/media-store";
+import { RECOVERED, mediaDay } from "../lib/media-store";
 import { IMAGE_STAGE, imageFileName, previousImages, resultImages } from "../lib/image-tool";
 import { AccessService } from "../lib/access";
 import { UploadStore, fileContextExcerpt, fileTextPage } from "../lib/upload-store";
@@ -262,6 +262,10 @@ test("a deleted chat's files move to Deleted chats and stay listed in the index;
     assert.equal(store.attachments("alice", chat.id).find(file => file.id === kept.id)?.missing, undefined);
     rmSync(store.media.absolute("alice@example.test/sorted/renamed.txt"));
     assert.deepEqual(await store.media.rescan("alice"), { checked: 2, missing: 1, relinked: 0 }, "A deleted file stays missing");
+    // An identical copy among the recovered files at the top of the folder is never linked to a chat.
+    mkdirSync(path.join(store.media.root, RECOVERED), { recursive: true });
+    writeFileSync(path.join(store.media.root, RECOVERED, "plan.txt"), "plan");
+    assert.deepEqual(await store.media.rescan("alice"), { checked: 2, missing: 1, relinked: 0 }, "Recovered files are never linked to a chat");
     writeFileSync(store.media.absolute("alice@example.test/sorted/renamed.txt"), "plan");
     const chart = store.attachments("alice", chat.id).find(file => file.name === "chart.png")!;
     const folder = path.posix.dirname(stored(db, chart.id).storagePath);
@@ -270,12 +274,14 @@ test("a deleted chat's files move to Deleted chats and stay listed in the index;
     assert.equal(existsSync(store.media.absolute(folder)), false);
     assert.equal(read(store, `alice@example.test/Deleted chats/${day} =SUM(A1) trip/chart.png`), "png");
     assert.equal(read(store, "alice@example.test/sorted/renamed.txt"), "plan", "Files elsewhere in the folder stay where they are");
+    assert.equal(readFileSync(path.join(store.media.root, RECOVERED, "plan.txt"), "utf8"), "plan");
     assert.equal((db.prepare("SELECT count(*) n FROM app_media_deleted").get() as { n: number }).n, 2);
     store.media.writeIndex();
     const csv = readFileSync(path.join(store.media.root, "index.csv"), "utf8");
     assert.match(csv, /alice@example\.test,'=SUM\(A1\) trip,\d{4}-\d\d-\d\d,Deleted chat,Generated,chart\.png,image\/png,3,/, "Formula-like titles are neutralised");
     assert.match(csv, /Deleted chat,Uploaded,plan\.txt,text\/plain,4,[^,]+,alice@example\.test\/sorted\/renamed\.txt,/);
     assert.match(readFileSync(path.join(store.media.root, "index.html"), "utf8"), /=SUM\(A1\) trip <em>\(deleted chat\)<\/em>/);
+    assert.equal(csv.includes(RECOVERED), false, "The index lists only files with a chat record");
   } finally { db.close(); }
 });
 test("originals saved in the database before the media folder are written out, verified and cleared", () => {
