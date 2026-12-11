@@ -38,6 +38,38 @@ const diagnosticSchema = z.object({
   frames: z.number().int().min(0).max(1_000_000),
   standalone: z.boolean(),
   device: z.enum(["iphone", "phone", "computer"]),
+  /** Safari's navigator.audioSession: whether it exists, the type voice chat set, and its state. */
+  audioSession: z.boolean().default(false),
+  sessionType: word(20).nullable().default(null),
+  sessionState: word(20).nullable().default(null),
+}).strict();
+/**
+ * Coming back to the page after it was in the background during voice chat or Read aloud: how long it was hidden, how much of the
+ * scheduled speech played meanwhile (from the AudioContext's clock), and what the browser did. Names and numbers only, never content.
+ */
+const backgroundSchema = z.object({
+  kind: z.enum(["voice", "read"]),
+  hiddenMs: z.number().int().min(0).max(24 * 3_600_000),
+  /** Seconds of speech played while hidden, and how much was scheduled to play in that time. */
+  played: z.number().min(0).max(86_400),
+  expected: z.number().min(0).max(86_400),
+  /** How far the AudioContext's clock moved while hidden (it stops while the context is interrupted). */
+  advanced: z.number().min(-1).max(86_400),
+  /** An answer was in progress at hide and was kept speaking. */
+  kept: z.boolean(),
+  /** The AudioContext's states while hidden, in order (e.g. "running" or "running,interrupted"). */
+  states: z.string().regex(/^[a-z]{1,16}(,[a-z]{1,16}){0,9}$/),
+  audioState: word(20).nullable(),
+  /** The reply's stream dropped, or speech was stopped from the lock screen, while hidden; the inaudible keep-alive ran. */
+  dropped: z.boolean(),
+  lockPause: z.boolean(),
+  keepAlive: z.boolean(),
+  audioSession: z.boolean(),
+  sessionType: word(20).nullable(),
+  sessionHide: word(20).nullable(),
+  sessionReturn: word(20).nullable(),
+  standalone: z.boolean(),
+  device: z.enum(["iphone", "phone", "computer"]),
 }).strict();
 /** Dictate (the microphone by the message box): how each attempt ended and which engine heard it, never what was said. */
 const dictationSchema = z.object({
@@ -69,8 +101,18 @@ export async function handleVoiceApi(request: Request, s: string[], ctx: AccessC
   if (s.length === 2 && s[1] === "diagnostic" && method === "POST") {
     const d = await readJson(request, diagnosticSchema, 4096);
     const reason = `${d.outcome} step=${d.step} error=${d.error ?? "-"} ms=${d.ms} rate=${d.sampleRate ?? "-"} audio=${d.audioState ?? "-"} capture=${d.capture ?? "-"}`
-      + ` fallback=${d.fallback ?? "-"} frames=${d.frames} standalone=${d.standalone ? 1 : 0} device=${d.device}`;
+      + ` fallback=${d.fallback ?? "-"} frames=${d.frames} standalone=${d.standalone ? 1 : 0} device=${d.device}`
+      + ` session=${d.audioSession ? 1 : 0} type=${d.sessionType ?? "-"} sstate=${d.sessionState ?? "-"}`;
     guard.record(ctx, "voice.connect", null, d.outcome === "connected" ? "allowed" : d.outcome === "blocked" ? "denied" : "error", reason, true);
+    return Response.json({ ok: true });
+  }
+  if (s.length === 2 && s[1] === "background" && method === "POST") {
+    const d = await readJson(request, backgroundSchema, 2048);
+    const reason = `${d.kind} hidden=${(d.hiddenMs / 1000).toFixed(1)}s played=${d.played.toFixed(1)}s expected=${d.expected.toFixed(1)}s advanced=${d.advanced.toFixed(1)}s`
+      + ` kept=${d.kept ? 1 : 0} states=${d.states} audio=${d.audioState ?? "-"} dropped=${d.dropped ? 1 : 0} lockpause=${d.lockPause ? 1 : 0} keepalive=${d.keepAlive ? 1 : 0}`
+      + ` session=${d.audioSession ? 1 : 0} type=${d.sessionType ?? "-"} sstate=${d.sessionHide ?? "-"}>${d.sessionReturn ?? "-"} standalone=${d.standalone ? 1 : 0} device=${d.device}`;
+    // Speech that should have played while hidden but didn't is the failure this row exists to catch.
+    guard.record(ctx, "voice.background", null, d.expected - d.played > 0.5 ? "error" : "allowed", reason, true);
     return Response.json({ ok: true });
   }
   if (s.length === 2 && s[1] === "dictation" && method === "POST") {

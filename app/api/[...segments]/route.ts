@@ -5,7 +5,7 @@ import { authFor } from "@/lib/auth";
 import { getStore } from "@/lib/store";
 import { AccessService, type AccessContext } from "@/lib/access";
 import { AppError, errorResponse } from "@/lib/errors";
-import { assertLocalRequest, readBytes, readJson, requireAccess, routePattern } from "@/lib/http";
+import { assertLocalRequest, clientKind, readBytes, readJson, requireAccess, routePattern } from "@/lib/http";
 import { LIMITS, MESSAGE_BODY_BYTES } from "@/lib/contracts";
 import { validateFileName } from "@/lib/files";
 import { imageAccess, listModels, modelLevels, prepareSession, replyReasoningEffort, runCopilotReply, type PreparedSession, type ReplyInput, type ReplyRunner } from "@/lib/copilot";
@@ -730,7 +730,7 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
   } catch (error) {
     if (security) {
       // The method and route (no IDs) say what was refused, also for callers that aren't signed in.
-      const reason = `${error instanceof AppError ? `http_${error.status}` : "invalid_request"} ${routePattern(request.method, route)}`;
+      const reason = `${error instanceof AppError ? `http_${error.status}` : "invalid_request"} ${routePattern(request.method, route)} client=${clientKind(request.headers.get("user-agent"))}`;
       try { security.record(access, category, null, "denied", reason, category !== "workspace.request"); }
       catch (auditError) { return errorResponse(auditError); }
     }

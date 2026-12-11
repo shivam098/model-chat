@@ -389,8 +389,8 @@ test("opening voice mode reports where it got to: names and numbers only, never 
   assert.equal((await post({ ...failed, outcome: "connected", step: "sound", error: null, frames: 40, audioState: "running", standalone: false, device: "computer" })).status, 200);
   const rows = () => db.prepare("SELECT outcome,reason,subjectId FROM app_audit WHERE action='voice.connect' ORDER BY rowid").all();
   assert.deepEqual(rows(), [
-    { outcome: "error", subjectId: "alice", reason: "failed step=sound error=Problem ms=20512 rate=44100 audio=interrupted capture=audioworklet fallback=- frames=0 standalone=1 device=iphone" },
-    { outcome: "allowed", subjectId: "alice", reason: "connected step=sound error=- ms=20512 rate=44100 audio=running capture=audioworklet fallback=- frames=40 standalone=0 device=computer" },
+    { outcome: "error", subjectId: "alice", reason: "failed step=sound error=Problem ms=20512 rate=44100 audio=interrupted capture=audioworklet fallback=- frames=0 standalone=1 device=iphone session=0 type=- sstate=-" },
+    { outcome: "allowed", subjectId: "alice", reason: "connected step=sound error=- ms=20512 rate=44100 audio=running capture=audioworklet fallback=- frames=40 standalone=0 device=computer session=0 type=- sstate=-" },
   ]);
   // No free text or extra fields (nothing said, no transcript), and no unknown steps.
   await assert.rejects(post({ ...failed, error: "Mic said hello" }), /invalid|expected|match/i);
@@ -413,9 +413,9 @@ test("voice chat leaves evidence before a session exists (a blocked tap, a faile
   assert.equal((await call("POST", ["voice", "diagnostic"], { ...base, outcome: "failed", step: "open", error: "InvalidStateError", audioState: "closed" })).status, 200);
   assert.equal((await call("POST", ["voice", "diagnostic"], { ...base, outcome: "failed", step: "session", error: "http_503", ms: 20004, standalone: false, device: "phone" })).status, 200);
   assert.deepEqual(db.prepare("SELECT outcome,reason FROM app_audit WHERE action='voice.connect' ORDER BY rowid").all(), [
-    { outcome: "denied", reason: "blocked step=loading error=- ms=0 rate=- audio=- capture=- fallback=- frames=0 standalone=1 device=iphone" },
-    { outcome: "error", reason: "failed step=open error=InvalidStateError ms=0 rate=- audio=closed capture=- fallback=- frames=0 standalone=1 device=iphone" },
-    { outcome: "error", reason: "failed step=session error=http_503 ms=20004 rate=- audio=- capture=- fallback=- frames=0 standalone=0 device=phone" },
+    { outcome: "denied", reason: "blocked step=loading error=- ms=0 rate=- audio=- capture=- fallback=- frames=0 standalone=1 device=iphone session=0 type=- sstate=-" },
+    { outcome: "error", reason: "failed step=open error=InvalidStateError ms=0 rate=- audio=closed capture=- fallback=- frames=0 standalone=1 device=iphone session=0 type=- sstate=-" },
+    { outcome: "error", reason: "failed step=session error=http_503 ms=20004 rate=- audio=- capture=- fallback=- frames=0 standalone=0 device=phone session=0 type=- sstate=-" },
   ]);
 
   const dictation = { outcome: "ended", error: null, ms: 5200, heard: false, standalone: false, device: "iphone" };
@@ -485,4 +485,25 @@ test("Dictate on this PC: the session's audio is written out for its own sign-in
     await assert.rejects(call("POST", ["voice", "sessions"], { purpose: "recording" }), /invalid|expected/i);
     await assert.rejects(call("POST", ["voice", "sessions"], { purpose: "dictation", extra: 1 }), /invalid|unrecognized|expected/i);
   } finally { closeVoiceSession(session.id); setVoiceEngine(null); }
+});
+
+test("coming back from the background is recorded: speech played against speech due, the context's states and the audio session; never content", async () => {
+  const { db, access } = fixture();
+  const ctx = access.resolve("alice", "alice-session");
+  const turns = { prepare: async () => undefined, speculate: () => undefined };
+  const post = (body: unknown, context = ctx) => handleVoiceApi(new Request("http://127.0.0.1/api/voice/background", {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }), ["voice", "background"], context, access, turns);
+  const spoke = { kind: "voice", hiddenMs: 12_400, played: 9.6, expected: 9.8, advanced: 12.3, kept: true, states: "running", audioState: "running", dropped: false,
+    lockPause: false, keepAlive: true, audioSession: true, sessionType: "play-and-record", sessionHide: "active", sessionReturn: "active", standalone: false, device: "iphone" };
+  assert.equal((await post(spoke)).status, 200);
+  assert.equal((await post({ ...spoke, played: 1.2, advanced: 1.2, states: "running,interrupted", audioState: "interrupted" })).status, 200);
+  assert.equal((await post({ ...spoke, kind: "read", kept: true, keepAlive: false, sessionType: "playback", lockPause: true, played: 3, expected: 3 })).status, 200);
+  assert.deepEqual(db.prepare("SELECT outcome,reason FROM app_audit WHERE action='voice.background' ORDER BY rowid").all(), [
+    { outcome: "allowed", reason: "voice hidden=12.4s played=9.6s expected=9.8s advanced=12.3s kept=1 states=running audio=running dropped=0 lockpause=0 keepalive=1 session=1 type=play-and-record sstate=active>active standalone=0 device=iphone" },
+    { outcome: "error", reason: "voice hidden=12.4s played=1.2s expected=9.8s advanced=1.2s kept=1 states=running,interrupted audio=interrupted dropped=0 lockpause=0 keepalive=1 session=1 type=play-and-record sstate=active>active standalone=0 device=iphone" },
+    { outcome: "allowed", reason: "read hidden=12.4s played=3.0s expected=3.0s advanced=12.3s kept=1 states=running audio=running dropped=0 lockpause=1 keepalive=0 session=1 type=playback sstate=active>active standalone=0 device=iphone" },
+  ]);
+  await assert.rejects(post({ ...spoke, states: "running; said hello" }), /invalid|expected|match/i);
+  await assert.rejects(post({ ...spoke, transcript: "hello" }), /invalid|unrecognized|expected/i);
+  await assert.rejects(post(spoke, { ...ctx, delegationId: "acting-1" }));
 });

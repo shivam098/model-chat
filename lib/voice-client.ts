@@ -532,6 +532,15 @@ export function awayCaption(away: VoiceAway | null, last: { id: string; text: st
   if (last.text) return `Answered while Model Chat was in the background: ${captionTail(last.text, 600)}`;
   return "The answer stopped while Model Chat was in the background. What was saved is in the chat.";
 }
+/**
+ * Seconds of the scheduled speech segments (AudioContext time) that fall within [from, to]: what was played while the page was hidden,
+ * when `to` is where the context's clock got to (it stops while the context is interrupted).
+ */
+export function overlapSeconds(segments: readonly { start: number; end: number }[], from: number, to: number) {
+  let total = 0;
+  for (const { start, end } of segments) total += Math.max(0, Math.min(end, to) - Math.max(start, from));
+  return Math.round(total * 10) / 10;
+}
 /** The tip added when Dictate (the microphone by the attach button) stops or fails, since it's easily mistaken for voice chat. */
 export const VOICE_CHAT_HINT = "For a spoken conversation, use Voice chat: the waveform button beside Send.";
 /** The end of the reply spoken so far, cut at a word, for the live caption. */

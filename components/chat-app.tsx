@@ -16,7 +16,7 @@ import { ModelPicker } from "./model-picker";
 import { ImagePlaceholder, ImageTile, isImageFile } from "./image-view";
 import { ACTIVE_RESEARCH, ResearchCard } from "./research-card";
 import { ThreadNav } from "./thread-nav";
-import { VoiceMode, dictationDiagnostic, failureName, readSavedPreferences, savePreferences, thisDevice, unlockVoiceAudio, voiceDiagnostic, voiceLabel, voiceUnlockError } from "./voice-mode";
+import { BackgroundMonitor, VoiceMode, audioSessionInfo, dictationDiagnostic, failureName, readSavedPreferences, savePreferences, setAudioSessionType, thisDevice, unlockVoiceAudio, voiceDiagnostic, voiceLabel, voiceUnlockError } from "./voice-mode";
 import { DictationProblem, LocalDictation, type DictationPhase } from "./local-dictation";
 import { DICTATION_MAX_MS, LineSplitter, VOICE_CHAT_HINT, VOICE_SPEED, chooseVoice, insertDictation, pcm16Base64ToFloat32, voiceBlocked, voiceFailure } from "@/lib/voice-client";
 import { isThinkingLevel, nearestLevel, THINKING_LABELS, type ThinkingLevel } from "@/lib/thinking";
@@ -217,6 +217,8 @@ export function ChatApp() {
   // Voice mode: whether this host can run it (its local speech engine), and the AudioContext of the open voice view.
   const [voiceInfo, setVoiceInfo] = useState<VoiceStatus | null>(null);
   const [voiceAudio, setVoiceAudio] = useState<AudioContext | null>(null);
+  /** iPhone: the tap that opened voice chat set Safari's audio session, so answers keep speaking in the background. */
+  const [voiceSpeakHidden, setVoiceSpeakHidden] = useState(false);
   const [projectPicker, setProjectPicker] = useState(false);
   const [codePanel, setCodePanel] = useState<PanelTab | null>(null);
   const [deciding, setDeciding] = useState<Set<string>>(() => new Set());
@@ -256,7 +258,7 @@ export function ChatApp() {
   /** The chat, model and thinking level the host last started a session for while typing (see prewarmReply). */
   const prewarmed = useRef<{ key: string; at: number } | null>(null);
   /** Read aloud with the host's voices: its request, sound output and the sentences scheduled to play. */
-  const localSpeech = useRef<{ controller: AbortController; context: AudioContext; sources: Set<AudioBufferSourceNode> } | null>(null);
+  const localSpeech = useRef<{ controller: AbortController; context: AudioContext; sources: Set<AudioBufferSourceNode>; background?: BackgroundMonitor; cleanup?: () => void } | null>(null);
   userRef.current = user;
   detailRef.current = detail;
   draftRef.current = draft;
@@ -297,6 +299,8 @@ export function ChatApp() {
   // Voice chat is for ordinary chats, never while acting as another user.
   const voiceAvailable = Boolean(voiceInfo?.available) && !codeChat && !acting;
   useEffect(() => { if (!voiceAvailable) setVoiceAudio(null); }, [voiceAvailable]);
+  // Voice chat closed (its microphone and speech have stopped): the audio session goes back to the default, if voice chat set it.
+  useEffect(() => () => { if (voiceAudio && audioSessionInfo().type === "play-and-record") setAudioSessionType("auto"); }, [voiceAudio]);
   useEffect(() => {
     if (dictating?.phase !== "recording") return;
     const since = Date.now();
@@ -1299,8 +1303,13 @@ export function ChatApp() {
     // With the host's speech engine (not while acting): voice mode's own voice and speed, made on the host.
     const chatId = detailRef.current?.chat.id;
     if (voiceInfo?.available && chatId && userRef.current) {
+      // iPhone: "playback" lets the reading go on in the background and on the lock screen (see setAudioSessionType). Never while
+      // Dictate is recording: "playback" can't record.
+      const appleMobile = thisDevice() === "iphone" && !localDictation.current;
+      if (appleMobile) setAudioSessionType("playback");
       const context = unlockVoiceAudio();
       if (context) { void readAloudLocally(id, chatId, voiceInfo, context); return; }
+      if (appleMobile) setAudioSessionType("auto");
     }
     if (!speechAvailable) { setNotice("Read-aloud is not supported by this browser."); return; }
     const epoch = speechEpoch.current;
@@ -1327,11 +1336,26 @@ export function ChatApp() {
     const current = () => speechEpoch.current === epoch;
     const controller = new AbortController();
     const sources = new Set<AudioBufferSourceNode>();
-    localSpeech.current = { controller, context, sources };
+    // While the page is hidden: an inaudible keep-alive until the last sentence has arrived, and a report on return (voice.background).
+    const background = new BackgroundMonitor("read", context, api);
+    let received = false;
+    const onVisibility = () => {
+      if (!current()) return;
+      if (document.visibilityState === "hidden") { background.hide(true); if (!received) background.keepAlive(true); }
+      else background.show();
+    };
+    const onState = () => background.state();
+    document.addEventListener("visibilitychange", onVisibility);
+    context.addEventListener("statechange", onState);
+    localSpeech.current = { controller, context, sources, background, cleanup: () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      context.removeEventListener("statechange", onState);
+    } };
     recognition.current?.stop();
     setSpeaking(id);
     const prefs = readSavedPreferences();
     let playEnd = 0;
+    let shown = false;
     const play = (pcm: string, sampleRate: number) => {
       const samples = pcm16Base64ToFloat32(pcm);
       if (!samples.length || !current()) return;
@@ -1344,8 +1368,11 @@ export function ChatApp() {
       const at = Math.max(context.currentTime + 0.05, playEnd);
       source.start(at);
       playEnd = at + buffer.duration;
+      background.schedule(at, playEnd);
       sources.add(source);
       source.onended = () => { sources.delete(source); source.disconnect(); };
+      // The lock screen shows "Read aloud · Model Chat" once reading has started; Pause or Stop there stops it.
+      if (!shown) { shown = true; readAloudMedia(true); }
     };
     try {
       const response = await fetch(`/api/chats/${chatId}/messages/${id}/speak`, {
@@ -1371,6 +1398,8 @@ export function ChatApp() {
         if (chunk.done) break;
       }
       for (const line of lines.flush()) handle(line);
+      received = true;
+      background.keepAlive(false);
       while (current() && context.currentTime < playEnd) await new Promise(resolve => setTimeout(resolve, 100));
     } catch (error) {
       if (current() && !(error instanceof DOMException && error.name === "AbortError")) setNotice(`Read-aloud stopped: ${message(error)}`);
@@ -1384,14 +1413,54 @@ export function ChatApp() {
     if (!playing) return;
     playing.controller.abort();
     for (const source of playing.sources) { source.onended = null; try { source.stop(); } catch { /* Already finished. */ } }
+    playing.cleanup?.();
+    const background = playing.background;
+    if (background?.isHidden) {
+      // Finished or stopped while the page is hidden: reported when it's back.
+      background.stop();
+      background.keepAlive(false);
+      const back = () => {
+        if (document.visibilityState !== "visible") return;
+        document.removeEventListener("visibilitychange", back);
+        background.show();
+        background.dispose();
+      };
+      document.addEventListener("visibilitychange", back);
+    } else background?.dispose();
+    readAloudMedia(false);
     void playing.context.close().catch(() => undefined);
+    // Reading has stopped: the audio session goes back to the default, unless something else (voice chat) has set its own since.
+    if (audioSessionInfo().type === "playback") setAudioSessionType("auto");
+  }
+  /** Read aloud on the lock screen and in Control Center: Pause or Stop there stops the reading. */
+  function readAloudMedia(on: boolean) {
+    const session = navigator.mediaSession;
+    if (!session) return;
+    try {
+      if (!on) {
+        if (session.metadata?.title !== "Read aloud") return;
+        session.metadata = null;
+        session.playbackState = "none";
+        for (const action of ["pause", "stop"] as const) session.setActionHandler(action, null);
+        return;
+      }
+      if (typeof MediaMetadata === "function") session.metadata = new MediaMetadata({ title: "Read aloud", artist: "Model Chat" });
+      session.playbackState = "playing";
+      for (const action of ["pause", "stop"] as const) session.setActionHandler(action, () => { localSpeech.current?.background?.lockPause(); stopSpeaking(); });
+    } catch { /* Media controls aren't supported here. */ }
   }
   // Voice chat's sound must start inside this tap (iPhones), so its AudioContext is created here and handed to the voice view.
   function openVoice() {
     if (!voiceAvailable || voiceAudio) return;
     if (voiceBlock) { setNotice(voiceBlock.text); void voiceDiagnostic(api, { outcome: "blocked", step: voiceBlock.step }); return; }
+    stopSpeaking();
+    // iPhone: "play-and-record" lets answers keep speaking in the background and on the lock screen (see setAudioSessionType). It is
+    // set here, in the tap, before the AudioContext and the microphone exist; voice chat sets it back to "auto" when it closes.
+    const appleMobile = thisDevice() === "iphone";
+    setVoiceSpeakHidden(appleMobile && setAudioSessionType("play-and-record"));
     const context = unlockVoiceAudio();
     if (!context) {
+      if (appleMobile) setAudioSessionType("auto");
       const reason = voiceUnlockError();
       setNotice(reason === "NoAudioContext" ? "Voice chat needs a browser that can play audio. Try Safari, Chrome, Edge or Brave."
         : `This browser wouldn't start sound for voice chat${reason ? ` (${reason})` : ""}. Close other apps playing sound, then tap Voice chat again; if it keeps happening, reload Model Chat.`);
@@ -1709,7 +1778,7 @@ export function ChatApp() {
       replyRunning={busy || remoteBusy} onStopReply={() => void stop()} />}
     {voiceAudio && voiceAvailable && voiceInfo && <VoiceMode key={user.id} audio={voiceAudio} status={voiceInfo} api={api} openStream={voiceStream} ensureChat={ensureChat}
       refreshChat={refreshChat} models={models} model={selectedModel} thinking={thinkingLevel ?? null} onModel={id => { setSelectedModel(id); setDraftState("saving"); }}
-      onClose={() => setVoiceAudio(null)} onError={report} lastAnswer={lastAnswer(detail)} />}
+      onClose={() => setVoiceAudio(null)} onError={report} lastAnswer={lastAnswer(detail)} speakHidden={voiceSpeakHidden} />}
     {projectPicker && <Dialog title="Open a project" onClose={() => setProjectPicker(false)}>
       <ProjectPicker api={api} root={codeStatus?.projectsRoot || null} platform={codeStatus?.platform} onOpen={openCodeChat} />
     </Dialog>}

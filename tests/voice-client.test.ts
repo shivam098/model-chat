@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   PcmQueue, RecentAudio, Resampler, VoiceActivityDetector, base64ToBytes, bytesToBase64, floatToPcm16, pcm16Base64ToFloat32,
-  pcm16ToBytes, readPreferences, VOICE_WEB_DEFAULT, awayCaption, hiddenPolicy, insertDictation, voiceBlocked, voiceDevice, voiceFailure, type VadEvent,
+  pcm16ToBytes, readPreferences, VOICE_WEB_DEFAULT, awayCaption, hiddenPolicy, insertDictation, overlapSeconds, voiceBlocked, voiceDevice, voiceFailure, type VadEvent,
 } from "../lib/voice-client";
 
 const RATE = 16_000;
@@ -239,4 +239,13 @@ test("Dictate's failures say what to do in Dictate's own terms", () => {
   assert.equal(voiceFailure({ status: 401 }, "iphone", "dictation").action, "signin");
   // Voice chat's wording is unchanged.
   assert.match(voiceFailure({ name: "NotFoundError" }, "computer").text, /then tap Try again\.$/);
+});
+
+test("speech played while hidden is the scheduled sentences overlapping the time the audio clock moved", () => {
+  const scheduled = [{ start: 10, end: 12 }, { start: 12, end: 15.5 }, { start: 16, end: 18 }];
+  assert.equal(overlapSeconds(scheduled, 11, 20), 6.5);
+  // The clock stopped at 13 (interrupted): 2 s played of the 6.5 s due.
+  assert.equal(overlapSeconds(scheduled, 11, 13), 2);
+  assert.equal(overlapSeconds(scheduled, 20, 30), 0);
+  assert.equal(overlapSeconds([], 0, 10), 0);
 });

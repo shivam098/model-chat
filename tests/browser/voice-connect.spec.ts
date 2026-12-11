@@ -159,7 +159,7 @@ test("the host audits every connect attempt with names and numbers only", async 
     const user = db.prepare("SELECT id FROM user WHERE email=?").get(email) as { id: string };
     const rows = db.prepare("SELECT outcome,reason FROM app_audit WHERE subjectId=? AND action='voice.connect' ORDER BY at").all(user.id) as { outcome: string; reason: string }[];
     expect(rows.length).toBeGreaterThanOrEqual(7);
-    for (const row of rows) expect(row.reason).toMatch(/^(connected|failed|abandoned) step=\w+ error=[\w-]+ ms=\d+ rate=[\d-]+ audio=[\w-]+ capture=[\w-]+ fallback=[\w-]+ frames=\d+ standalone=[01] device=(iphone|phone|computer)$/);
+    for (const row of rows) expect(row.reason).toMatch(/^(connected|failed|abandoned) step=\w+ error=[\w-]+ ms=\d+ rate=[\d-]+ audio=[\w-]+ capture=[\w-]+ fallback=[\w-]+ frames=\d+ standalone=[01] device=(iphone|phone|computer) session=[01] type=[\w-]+ sstate=[\w-]+$/);
     expect(rows.some(row => row.outcome === "error" && row.reason.startsWith("failed step=permission error=NotAllowedError"))).toBe(true);
     expect(rows.some(row => row.outcome === "error" && row.reason.startsWith("abandoned step=permission"))).toBe(true);
   } finally { db.close(); }

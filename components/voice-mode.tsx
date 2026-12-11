@@ -6,7 +6,7 @@ import type { Model, VoiceStatus, VoiceStreamEvent } from "@/lib/contracts";
 import {
   CHUNK_SAMPLES, FRAME_QUALITY, LineSplitter, MAX_CHUNK_SAMPLES, PAUSE_PRESETS, PRE_ROLL_MS, PcmQueue, RecentAudio, Resampler, VOICE_PREFERENCES_KEY,
   VOICE_SAMPLE_RATE, VOICE_SPEED, VoiceActivityDetector, localStamp, answerDelaySeconds, backoffMs, captionTail, chooseVoice, fitWithin, floatToPcm16,
-  awayCaption, hiddenPolicy, isPhoneLike, levelDb, orbLevel, pcm16Base64ToFloat32, pcm16ToBytes, readPreferences, voiceDevice, voiceFailure, type PausePreset, type VadEvent,
+  awayCaption, hiddenPolicy, isPhoneLike, overlapSeconds, levelDb, orbLevel, pcm16Base64ToFloat32, pcm16ToBytes, readPreferences, voiceDevice, voiceFailure, type PausePreset, type VadEvent,
   type VoiceAway, type VoiceDevice, type VoicePreferences, type VoiceTurnMetrics,
 } from "@/lib/voice-client";
 
@@ -32,6 +32,8 @@ export interface VoiceModeProps {
   onError: (error: unknown) => void;
   /** The open chat's latest answer: a reply that went on while the page was in the background is shown from here on return. */
   lastAnswer?: { id: string; chatId: string; text: string; status: string } | null;
+  /** iPhone: the tap set Safari's audio session to "play-and-record", so answers keep speaking in the background (the opener resets it). */
+  speakHidden?: boolean;
 }
 /** What the problem block offers: Try again, Sign in again (an expired sign-in), or only closing voice chat. */
 export interface VoiceProblem { text: string; action: "retry" | "signin" | "none" }
@@ -41,6 +43,128 @@ function standaloneApp() {
   return Boolean(window.matchMedia?.("(display-mode: standalone)").matches || (navigator as Navigator & { standalone?: boolean }).standalone);
 }
 export function thisDevice(): VoiceDevice { return voiceDevice(navigator.userAgent, navigator.platform, navigator.maxTouchPoints); }
+type AudioSessionType = "auto" | "playback" | "play-and-record";
+interface DomAudioSession { type: string; state?: string }
+function domAudioSession(): DomAudioSession | null {
+  if (typeof navigator === "undefined") return null;
+  const session = (navigator as Navigator & { audioSession?: DomAudioSession }).audioSession;
+  return session && typeof session === "object" && "type" in session ? session : null;
+}
+/**
+ * Safari's audio session type (navigator.audioSession). With "play-and-record" (voice chat) or "playback" (Read aloud), WebKit lets an
+ * AudioContext started by a tap keep playing while the page is in the background or the phone is locked (WebKit bug 261554, in
+ * iOS 17.5 and later); with the default ("auto") iOS interrupts it as the page leaves the screen. "play-and-record" is the same audio
+ * category and mode WebKit already uses while the microphone is open (PlayAndRecord, VideoChat; the loudspeaker unless the input
+ * prefers the receiver), so answers sound the same. Set it in the tap, before the AudioContext and the microphone exist, and back to
+ * "auto" once both have stopped: never while capturing. Only on iPhones and iPads, where the background stops a page's audio.
+ */
+export function setAudioSessionType(type: AudioSessionType) {
+  const session = domAudioSession();
+  if (!session) return false;
+  try { session.type = type; return session.type === type; } catch { return false; }
+}
+export function audioSessionInfo() {
+  const session = domAudioSession();
+  return { exists: Boolean(session), type: session?.type ?? null, state: session?.state ?? null };
+}
+/** An inaudible signal (-90 dBFS) that keeps a page counting as "playing audio" between sentences while it is in the background. */
+const KEEP_ALIVE_LEVEL = 10 ** (-90 / 20);
+interface HiddenState {
+  at: number; ctx: number; states: string[]; kept: boolean; dropped: boolean; lockPause: boolean; keepAlive: boolean;
+  /** When speech was stopped on purpose while hidden (wall clock, and where the audio clock was then): nothing after it was due. */
+  stoppedWall: number | null; stoppedCtx: number | null;
+  sessionHide: string | null;
+}
+/**
+ * What speech did while the page was in the background, reported on return as voice.background (names and numbers only): how much of
+ * the scheduled speech played, by the AudioContext's own clock, against what was due in that time. Also runs the keep-alive.
+ */
+export class BackgroundMonitor {
+  private hidden: HiddenState | null = null;
+  private readonly scheduled: { start: number; end: number }[] = [];
+  private keeper: ConstantSourceNode | null = null;
+  constructor(private readonly kind: "voice" | "read", private readonly audio: AudioContext, private readonly api: Api) {}
+  /** A sentence scheduled to play over [start, end] (AudioContext time). */
+  schedule(start: number, end: number) {
+    this.scheduled.push({ start, end });
+    if (this.scheduled.length > 400) this.scheduled.splice(0, 200);
+  }
+  hide(kept: boolean) {
+    this.hidden = { at: performance.now(), ctx: this.audio.currentTime, states: [String(this.audio.state)], kept, dropped: false, lockPause: false,
+      keepAlive: false, stoppedWall: null, stoppedCtx: null, sessionHide: audioSessionInfo().state };
+  }
+  /**
+   * Speech was stopped on purpose (the lock screen's Pause, leaving the answer, the end of Read aloud): while hidden, nothing after this
+   * moment was due (by the wall clock, so speech an interruption silenced before it still counts as missing). On screen, sentences that
+   * were cancelled are dropped from the schedule.
+   */
+  stop() {
+    if (this.hidden) {
+      if (this.hidden.stoppedWall === null) { this.hidden.stoppedWall = performance.now(); this.hidden.stoppedCtx = this.audio.currentTime; }
+      return;
+    }
+    const now = this.audio.currentTime;
+    for (let index = this.scheduled.length - 1; index >= 0; index--) {
+      const segment = this.scheduled[index];
+      if (segment.start >= now) this.scheduled.splice(index, 1);
+      else if (segment.end > now) segment.end = now;
+    }
+  }
+  get isHidden() { return Boolean(this.hidden); }
+  /** The AudioContext changed state (Safari's "interrupted" stops its clock). */
+  state() {
+    const states = this.hidden?.states;
+    const now = String(this.audio.state);
+    if (states && states.at(-1) !== now && states.length < 10) states.push(now);
+  }
+  dropped() { if (this.hidden) this.hidden.dropped = true; }
+  /** Pause or Stop on the lock screen. */
+  lockPause() {
+    if (!this.hidden) return;
+    this.hidden.lockPause = true;
+    this.stop();
+  }
+  keepAlive(on: boolean) {
+    if (on && !this.keeper && this.audio.state !== "closed") {
+      try {
+        const node = this.audio.createConstantSource();
+        node.offset.value = KEEP_ALIVE_LEVEL;
+        node.connect(this.audio.destination);
+        node.start();
+        this.keeper = node;
+        if (this.hidden) this.hidden.keepAlive = true;
+      } catch { /* No ConstantSourceNode: speech still plays; only a long gap between sentences may let the page sleep. */ }
+    } else if (!on && this.keeper) {
+      const node = this.keeper;
+      this.keeper = null;
+      try { node.stop(); } catch { /* Already stopped. */ }
+      node.disconnect();
+    }
+  }
+  /** Back on screen: report what happened while hidden (if it was hidden for at least 2 s). */
+  show() {
+    const hidden = this.hidden;
+    this.hidden = null;
+    this.keepAlive(false);
+    if (!hidden) return;
+    const hiddenMs = performance.now() - hidden.at;
+    if (hiddenMs < 2000) return;
+    const states = [...hidden.states];
+    if (states.at(-1) !== String(this.audio.state) && states.length < 10) states.push(String(this.audio.state));
+    const due = hidden.ctx + ((hidden.stoppedWall ?? performance.now()) - hidden.at) / 1000;
+    const reached = Math.min(this.audio.currentTime, hidden.stoppedCtx ?? Number.POSITIVE_INFINITY);
+    const session = audioSessionInfo();
+    const body = {
+      kind: this.kind, hiddenMs: Math.min(Math.round(hiddenMs), 24 * 3_600_000), played: overlapSeconds(this.scheduled, hidden.ctx, reached),
+      expected: overlapSeconds(this.scheduled, hidden.ctx, due), advanced: Math.max(-1, Math.round((this.audio.currentTime - hidden.ctx) * 10) / 10),
+      kept: hidden.kept, states: states.map(state => state.replace(/[^a-z]/g, "").slice(0, 16) || "unknown").join(","), audioState: clean(String(this.audio.state), 20),
+      dropped: hidden.dropped, lockPause: hidden.lockPause, keepAlive: hidden.keepAlive, audioSession: session.exists, sessionType: clean(session.type, 20),
+      sessionHide: clean(hidden.sessionHide, 20), sessionReturn: clean(session.state, 20), standalone: standaloneApp(), device: AUDIT_DEVICE[thisDevice()],
+    };
+    void this.api("/api/voice/background", { method: "POST", body: JSON.stringify(body) }).catch(() => undefined);
+  }
+  dispose() { this.keepAlive(false); this.hidden = null; }
+}
 const AUDIT_DEVICE = { iphone: "iphone", android: "phone", computer: "computer" } as const;
 /** An error's name for the audit: the HTTP status for a request Model Chat refused, otherwise the browser's own name. */
 export function failureName(error: unknown) {
@@ -58,6 +182,7 @@ export function voiceDiagnostic(api: Api, d: { outcome: "connected" | "failed" |
     outcome: d.outcome, step: d.step, error: clean(d.error, 40), ms: Math.min(Math.max(0, Math.round(d.ms ?? 0)), 24 * 3_600_000),
     sampleRate: d.sampleRate ? Math.round(d.sampleRate) : null, audioState: clean(d.audioState, 20), capture: d.capture ?? null, fallback: clean(d.fallback, 40),
     frames: Math.min(d.frames ?? 0, 1_000_000), standalone: standaloneApp(), device: AUDIT_DEVICE[thisDevice()],
+    ...((session => ({ audioSession: session.exists, sessionType: clean(session.type, 20), sessionState: clean(session.state, 20) }))(audioSessionInfo())),
   };
   // keepalive only when voice chat is closing (the page may be going too): an ordinary request otherwise, the same as every other one.
   return api("/api/voice/diagnostic", { method: "POST", body: JSON.stringify(body), keepalive: d.outcome === "abandoned" }).then(() => undefined, () => undefined);
@@ -372,6 +497,15 @@ class VoiceEngine {
   private pausedFor: "hidden" | "muted" | "interrupted" | "user" | null = null;
   /** The chat of a reply left running in the background, refreshed on return so its answer shows. */
   private awayChat: string | null = null;
+  /**
+   * An answer keeps speaking while the page is hidden (iPhone, with the audio session set in the tap): the microphone stops, and
+   * listening comes back with the page. `micSuspended` marks that state; the monitor reports what played meanwhile.
+   */
+  private readonly speakHidden: boolean;
+  private micSuspended = false;
+  private readonly background: BackgroundMonitor;
+  /** The lock screen's controls appear once speech has started (iOS ignores them otherwise). */
+  private mediaShown = false;
   /** The error behind the problem shown, for Sign in again, and what the problem offers (the circle does the same). */
   private failure: unknown = null;
   private problemAction: VoiceProblem["action"] = "retry";
@@ -380,6 +514,8 @@ class VoiceEngine {
     private readonly video: () => HTMLVideoElement | null, private prefs: VoicePreferences) {
     this.resampler = new Resampler(audio.sampleRate);
     this.vad.setSilence(PAUSE_PRESETS[prefs.pause]);
+    this.speakHidden = this.device === "iphone" && Boolean(props().speakHidden);
+    this.background = new BackgroundMonitor("voice", audio, props().api);
     this.output = audio.createGain();
     this.analyser = audio.createAnalyser();
     this.analyser.fftSize = 1024;
@@ -484,6 +620,7 @@ class VoiceEngine {
     this.media("none");
     this.stopMic();
     this.stopPlayback();
+    this.background.dispose();
     if (this.capture?.listener === this.listen) this.capture.listener = null;
     this.output.disconnect();
     this.analyser.disconnect();
@@ -559,7 +696,8 @@ class VoiceEngine {
     metrics().state = phase;
     this.view.phase(phase);
     this.checkSound();
-    this.media(phase === "paused" || phase === "error" ? "paused" : "playing");
+    if (phase === "speaking" || hiddenPolicy(this.device) === "continue") this.mediaShown = true;
+    if (this.mediaShown) this.media(phase === "paused" || phase === "error" ? "paused" : "playing");
   }
   /**
    * Shows voice chat as playing media (the lock screen and notification controls, play and pause from a headset). Browsers other
@@ -577,8 +715,11 @@ class VoiceEngine {
       }
       if (!session.metadata && typeof MediaMetadata === "function") session.metadata = new MediaMetadata({ title: "Voice chat", artist: "Model Chat" });
       session.playbackState = state;
-      session.setActionHandler("play", () => { if (this.phase === "paused") void this.resume(); });
-      session.setActionHandler("pause", () => this.pause("user"));
+      // iPhone: Pause on the lock screen stops the speaking (the answer still finishes and is saved), and listening resumes with the
+      // page. Elsewhere voice chat keeps going in the background, so Play and Pause continue and pause it as before.
+      const appleMobile = hiddenPolicy(this.device) === "pause";
+      session.setActionHandler("play", () => { if (this.phase === "paused" && (!appleMobile || document.visibilityState === "visible")) void this.resume(); });
+      session.setActionHandler("pause", () => { if (appleMobile) this.stopSpeaking(); else this.pause("user"); });
     } catch { /* Media controls aren't supported here. */ }
   }
   private fail(error: unknown) {
@@ -653,8 +794,8 @@ class VoiceEngine {
     this.step("capture");
     try { capture = await captureFor(this.audio); }
     catch (error) { this.connectError = errorName(error) || "Error"; stopStream(stream); throw new Problem(`This browser couldn't process microphone audio (${errorText(error)}).`, false); }
-    // Paused meanwhile, or the session failed while the microphone was opening: don't leave it on.
-    if (this.closed || this.phase === "paused" || this.phase === "error") { stopStream(stream); return; }
+    // Paused meanwhile, hidden again (iPhone), or the session failed while the microphone was opening: don't leave it on.
+    if (this.closed || this.phase === "paused" || this.phase === "error" || this.micSuspended) { stopStream(stream); return; }
     this.capture = capture;
     capture.listener = this.listen;
     this.mic = stream;
@@ -701,7 +842,7 @@ class VoiceEngine {
     this.capture = capture;
     this.source.connect(capture.node);
   }
-  private opening() { return !this.closed && this.phase !== "paused" && this.phase !== "error"; }
+  private opening() { return !this.closed && this.phase !== "paused" && this.phase !== "error" && !this.micSuspended; }
   /** Microphone audio is arriving. If it doesn't, the sound is asleep: wake it, and failing that ask for a tap. */
   private async heard() {
     const before = this.frames;
@@ -951,7 +1092,18 @@ class VoiceEngine {
     if (reply.chatId) this.afterTurn(reply.chatId);
     // The room's echo of the last words fades before ordinary listening thresholds apply again.
     setTimeout(() => { if (!this.reply) this.vad.setEchoGuard(false); }, ECHO_TAIL_MS);
-    if (this.phase === "thinking" || this.phase === "speaking") this.setPhase("listening");
+    if (this.phase === "thinking" || this.phase === "speaking") this.afterSpeech();
+  }
+  /** The answer's speech is done: listen again, or (still in the background) wait for the page, letting it sleep. */
+  private afterSpeech() {
+    this.background.keepAlive(false);
+    if (this.micSuspended) {
+      this.micSuspended = false;
+      this.pausedFor = "hidden";
+      this.setPhase("paused");
+      return;
+    }
+    this.setPhase("listening");
   }
   private onReplyEvent(reply: Reply, item: VoiceStreamEvent) {
     if (reply.interrupted || this.closed) return;
@@ -995,6 +1147,7 @@ class VoiceEngine {
     const startAt = Math.max(this.audio.currentTime + 0.02, this.playEnd);
     source.start(startAt);
     this.playEnd = startAt + duration;
+    this.background.schedule(startAt, startAt + duration);
     this.sources.add(source);
     source.onended = () => { this.sources.delete(source); source.disconnect(); };
     this.vad.setEchoGuard(true);
@@ -1019,6 +1172,7 @@ class VoiceEngine {
     return performance.now() + (contextTime - this.audio.currentTime + (this.audio.outputLatency || this.audio.baseLatency || 0)) * 1000;
   }
   private stopPlayback() {
+    this.background.stop();
     for (const source of this.sources) {
       source.onended = null;
       try { source.stop(); } catch { /* Already finished. */ }
@@ -1044,7 +1198,8 @@ class VoiceEngine {
     reply.controller.abort();
     reply.turn.metrics.outcome = reply.done ? reply.turn.metrics.outcome ?? "done" : "background";
     if (reply.chatId) this.afterTurn(reply.chatId);
-  }  private interrupt(listen: boolean) {
+  }
+  private interrupt(listen: boolean) {
     this.stopPlayback();
     this.vad.setEchoGuard(false);
     const reply = this.reply;
@@ -1099,27 +1254,61 @@ class VoiceEngine {
 
   // Backgrounding, network and sound
   /**
-   * In the background, iPhones (every browser there uses Safari's engine) stop a page's microphone, so voice mode pauses: the reply in
-   * progress goes on and is saved on the host, and listening picks up again on return. Other browsers keep delivering microphone audio,
+   * In the background, iPhones (every browser there uses Safari's engine) stop a page's microphone, so listening pauses and picks up
+   * again on return. An answer already in progress keeps speaking (the audio session set in the tap allows it) and is saved on the host;
+   * without that audio session the answer stops being spoken there, and is still saved. Other browsers keep delivering microphone audio,
    * so voice mode carries on listening, answering and speaking; if one mutes the microphone after all, it pauses the same way.
    * The voice session stays open throughout (the host closes it after 10 idle minutes).
    */
   private readonly onVisibility = () => {
     if (document.visibilityState === "hidden") {
+      if (this.closed) return;
+      const keep = Boolean(this.reply) && this.speakHidden && this.audio.state === "running" && hiddenPolicy(this.device) === "pause";
+      this.background.hide(keep || (Boolean(this.reply) && hiddenPolicy(this.device) === "continue"));
       // While sharing the screen you're probably showing another tab or window, so that keeps going.
       if (this.visualKind === "screen") return;
       if (this.phase === "paused") { if (this.pausedFor !== "user") this.pausedFor = "hidden"; return; }
-      if (hiddenPolicy(this.device) === "pause") { this.pause("hidden"); return; }
+      if (hiddenPolicy(this.device) === "pause") { if (keep) this.suspendListening(); else this.pause("hidden"); return; }
       // A camera stops in the background: it comes back with the page.
       if (this.visualKind === "camera") { this.resumeCamera = true; this.stopVisual(); }
       return;
     }
+    this.background.show();
     if (this.awayChat) { const chatId = this.awayChat; void this.props().refreshChat(chatId).catch(error => this.reportAccount(error)); }
-    if (this.phase === "paused" && (this.pausedFor === "hidden" || this.pausedFor === "muted")) void this.resume();
+    if (this.micSuspended) void this.resumeListening();
+    else if (this.phase === "paused" && (this.pausedFor === "hidden" || this.pausedFor === "muted")) void this.resume();
     else if (this.resumeCamera && LIVE.includes(this.phase)) { this.resumeCamera = false; void this.setVisual("camera"); }
   };
+  /** Hidden during an answer (iPhone): the microphone and camera stop, the answer keeps speaking, and an inaudible signal fills gaps. */
+  private suspendListening() {
+    this.dropUtterance();
+    this.stopMic();
+    this.resumeCamera = this.visualKind === "camera" || this.resumeCamera;
+    if (this.visualKind === "camera") this.stopVisual();
+    this.micSuspended = true;
+    this.background.keepAlive(true);
+  }
+  /** Back while the answer is still speaking: the microphone opens again, so talking over it interrupts as usual. */
+  private async resumeListening() {
+    this.micSuspended = false;
+    this.background.keepAlive(false);
+    this.enableSound();
+    try {
+      await this.startMic();
+      if (this.resumeCamera && !this.closed && !this.micSuspended && document.visibilityState === "visible") { this.resumeCamera = false; void this.setVisual("camera"); }
+    } catch (error) { if (!this.micSuspended) this.fail(error); }
+  }
+  /** Pause or Stop on the lock screen (or in Control Center): stop speaking; the answer still finishes and is saved in the chat. */
+  private stopSpeaking() {
+    if (this.closed) return;
+    if (!this.reply) { if (this.phase !== "paused" && document.visibilityState === "visible") this.pause("user"); return; }
+    this.background.lockPause();
+    this.pause(this.micSuspended || document.visibilityState === "hidden" ? "hidden" : "user");
+  }
   private pause(reason: "hidden" | "muted" | "interrupted" | "user") {
     if (this.closed || this.phase === "paused" || this.phase === "error") return;
+    this.micSuspended = false;
+    this.background.keepAlive(false);
     const reply = this.reply;
     const away: VoiceAway | null = !reply || reason === "user" ? null
       : reply.messageId && reply.chatId ? { chatId: reply.chatId, messageId: reply.messageId } : "lost";
@@ -1164,6 +1353,7 @@ class VoiceEngine {
   private readonly onPageHide = (event: PageTransitionEvent) => { if (event.persisted) this.pause("hidden"); };
   private readonly onPageShow = (event: PageTransitionEvent) => { if (event.persisted) this.onVisibility(); };
   private readonly onAudioState = () => {
+    this.background.state();
     // Safari's "interrupted": a phone call or another app took the audio. In the background, it resumes with the page.
     if (String(this.audio.state) === "interrupted" && LIVE.includes(this.phase)) this.pause(document.visibilityState === "hidden" ? "hidden" : "interrupted");
     else this.checkSound();
@@ -1173,6 +1363,12 @@ class VoiceEngine {
   /** The network dropped: stop, and when it's back, show the saved chat and listen again. The host finishes and saves the answer. */
   private lostConnection() {
     if (this.closed || this.phase === "paused" || this.phase === "error") return;
+    // In the background (iPhone) the microphone can't reopen: wait for the page, which shows the saved answer and listens again.
+    if (this.micSuspended || (document.visibilityState === "hidden" && hiddenPolicy(this.device) === "pause")) {
+      this.background.dropped();
+      this.pause("hidden");
+      return;
+    }
     const reply = this.reply;
     this.reply = null;
     if (reply) {
@@ -1267,6 +1463,7 @@ export function VoiceMode(props: VoiceModeProps) {
   const prefsRef = useRef(prefs);
   const [device] = useState(() => ({
     kind: thisDevice(),
+    speakHidden: thisDevice() === "iphone" && Boolean(props.speakHidden),
     phone: isPhoneLike(navigator.userAgent, navigator.platform, navigator.maxTouchPoints),
     camera: typeof navigator.mediaDevices?.getUserMedia === "function",
     screen: typeof navigator.mediaDevices?.getDisplayMedia === "function",
@@ -1370,7 +1567,9 @@ export function VoiceMode(props: VoiceModeProps) {
       </div>}
       {notice && <p className="voice-notice" role="status">{notice}</p>}
       {answered && <div className="voice-captions voice-away" role="status"><p className="voice-caption-reply">{answered}</p></div>}
-      {device.kind === "iphone" && phase !== "error" && <p className="voice-note voice-away-note">On iPhone, listening pauses while Model Chat isn&apos;t on screen and picks up again when you come back.</p>}
+      {device.kind === "iphone" && phase !== "error" && <p className="voice-note voice-away-note">{device.speakHidden
+        ? "On iPhone, answers keep speaking while Model Chat is in the background or the phone is locked. Listening pauses and picks up again when you come back."
+        : "On iPhone, listening pauses while Model Chat isn't on screen and picks up again when you come back."}</p>}
       {prefs.captions && (heard || spoken) && <div className="voice-captions">
         {heard && <p className="voice-caption-you"><span className="sr-only">You said: </span>{heard}</p>}
         {spoken && <p className="voice-caption-reply"><span className="sr-only">Answer: </span>{captionTail(spoken)}</p>}

@@ -128,6 +128,27 @@ test("Android: voice chat keeps listening in the background; if the browser mute
   await page.context().close();
 });
 
+test("Android: the notification's Pause and Play pause and continue voice chat, also in the background", async () => {
+  const { page, errors } = await open(ANDROID, { init: () => {
+    const host = window as unknown as { __media: Record<string, () => void> };
+    host.__media = {};
+    const set = navigator.mediaSession.setActionHandler.bind(navigator.mediaSession);
+    navigator.mediaSession.setActionHandler = (action, handler) => {
+      if (handler) host.__media[action] = () => handler({ action } as MediaSessionActionDetails); else delete host.__media[action];
+      set(action, handler);
+    };
+  } });
+  const dialog = await start(page);
+  await expect(status(dialog)).toHaveText(/^Listening/, { timeout: 15_000 });
+  await setHidden(page, true);
+  await page.evaluate(() => (window as unknown as { __media: Record<string, () => void> }).__media.pause());
+  await expect(status(dialog)).toHaveText(/^Paused/);
+  await page.evaluate(() => (window as unknown as { __media: Record<string, () => void> }).__media.play());
+  await expect(status(dialog)).toHaveText(/^Listening/, { timeout: 15_000 });
+  expect(errors).toEqual([]);
+  await page.context().close();
+});
+
 test("iPhone: voice chat pauses in the background and resumes by itself on return, keeping its session", async () => {
   const { page, calls, errors } = await open(IPHONE);
   const dialog = await start(page);
@@ -260,9 +281,9 @@ test("the host audits these attempts by name and number only, and a refused requ
     expect(rows.some(row => row.action === "voice.connect" && row.reason.startsWith("failed step=session error=TimeoutError "))).toBe(true);
     expect(rows.some(row => row.action === "voice.dictation" && row.reason.startsWith("ended error=- ") && row.reason.includes(" heard=0 "))).toBe(true);
     for (const row of rows.filter(item => item.action === "voice.connect")) {
-      expect(row.reason).toMatch(/^(connected|failed|abandoned|blocked) step=\w+ error=[\w-]+ ms=\d+ rate=[\d-]+ audio=[\w-]+ capture=[\w-]+ fallback=[\w-]+ frames=\d+ standalone=[01] device=(iphone|phone|computer)$/);
+      expect(row.reason).toMatch(/^(connected|failed|abandoned|blocked) step=\w+ error=[\w-]+ ms=\d+ rate=[\d-]+ audio=[\w-]+ capture=[\w-]+ fallback=[\w-]+ frames=\d+ standalone=[01] device=(iphone|phone|computer) session=[01] type=[\w-]+ sstate=[\w-]+$/);
     }
     const refused = db.prepare("SELECT reason FROM app_audit WHERE action='workspace.request' AND outcome='denied' ORDER BY rowid DESC LIMIT 20").all() as { reason: string }[];
-    expect(refused.map(row => row.reason)).toContain("http_401 POST /api/voice/sessions");
+    expect(refused.map(row => row.reason)).toContain("http_401 POST /api/voice/sessions client=desktop");
   } finally { db.close(); }
 });

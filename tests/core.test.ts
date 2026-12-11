@@ -8,7 +8,7 @@ import { buildPrompt } from "../lib/context";
 import { createChatStream, followReply, stopReply } from "../lib/stream";
 import { modelPromptTokens, replyReasoningEffort, safeSessionConfig } from "../lib/copilot";
 import type { ModelInfo } from "@github/copilot-sdk";
-import { assertLocalRequest, readBytes, routePattern } from "../lib/http";
+import { assertLocalRequest, clientKind, readBytes, routePattern } from "../lib/http";
 import { runtimeEnvironment } from "../lib/runtime-env.mjs";
 import { dictationConstructor, voiceError } from "../lib/voice";
 import { LIMITS } from "../lib/contracts";
@@ -227,4 +227,17 @@ test("a refused request is audited with its method and route, never an ID, file 
   assert.equal(routePattern("GET", ["files", "Secret_Plan"]), "GET /api/files/*");
   assert.equal(routePattern("delete me", ["chats"]), "OTHER /api/chats");
   assert.equal(routePattern("GET", ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]), "GET /api/a/b/c/d/e/f/g/h/\u2026");
+});
+
+test("refused requests record a coarse kind of client, never the User-Agent", () => {
+  const ios = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko)";
+  assert.equal(clientKind(`${ios} Version/27.2 Mobile/15E148 Safari/604.1`), "ios-safari");
+  assert.equal(clientKind(`${ios} Mobile/15E148`), "ios-home-screen");
+  assert.equal(clientKind(`${ios} CriOS/131.0.6778.73 Mobile/15E148 Safari/604.1`), "ios-chrome");
+  assert.equal(clientKind(`${ios} EdgiOS/131.0 Mobile/15E148 Safari/604.1`), "ios-other");
+  assert.equal(clientKind(`${ios} Mobile/15E148 Instagram 350.0`), "ios-other");
+  assert.equal(clientKind("Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"), "android");
+  assert.equal(clientKind("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"), "desktop");
+  assert.equal(clientKind("curl/8.6.0"), "other");
+  assert.equal(clientKind(null), "other");
 });

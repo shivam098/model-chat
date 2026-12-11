@@ -54,6 +54,23 @@ export async function readBytes(request: Request, maximum: number) {
  * a plain lowercase word `*` (so an unauthenticated caller can't write arbitrary text into the audit). For example
  * "POST /api/voice/sessions/:id/audio".
  */
+/**
+ * A coarse kind of client for refused-request rows, from the User-Agent; never the User-Agent itself. iOS home-screen web apps report
+ * Safari's engine without the "Version/… Safari/" token, which tells them apart from Safari tabs (iPads asking for desktop sites
+ * report a Mac, so they count as "desktop").
+ */
+export function clientKind(userAgent: string | null | undefined) {
+  const ua = userAgent ?? "";
+  if (/iPhone|iPad|iPod/.test(ua)) {
+    if (/CriOS\//.test(ua)) return "ios-chrome";
+    if (/EdgiOS|FxiOS|OPiOS|GSA\/|FBAN|FBAV|Instagram|WhatsApp|Line\//.test(ua)) return "ios-other";
+    if (/Version\/[\d.]+.*Safari\//.test(ua)) return "ios-safari";
+    return "ios-home-screen";
+  }
+  if (/Android/.test(ua)) return "android";
+  if (/Windows|Macintosh|Linux|CrOS/.test(ua)) return "desktop";
+  return "other";
+}
 export function routePattern(method: string, segments: readonly string[]) {
   const parts = segments.slice(0, 8).map(part => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(part) ? ":id"
     : /^\d{1,12}$/.test(part) ? ":n" : /^[a-z][a-z0-9-]{0,39}$/.test(part) ? part : "*");
