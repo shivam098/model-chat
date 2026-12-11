@@ -12,6 +12,12 @@ import { assertLocalRequest, clientKind, readBytes, routePattern } from "../lib/
 import { runtimeEnvironment } from "../lib/runtime-env.mjs";
 import { dictationConstructor, voiceError } from "../lib/voice";
 import { LIMITS } from "../lib/contracts";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import Markdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import { remarkLineBreaks } from "../lib/markdown-breaks";
+import { modelLabel } from "../lib/model-label";
 
 function fixture(file = ":memory:") {
   const db = new Database(file);
@@ -240,4 +246,23 @@ test("refused requests record a coarse kind of client, never the User-Agent", ()
   assert.equal(clientKind("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"), "desktop");
   assert.equal(clientKind("curl/8.6.0"), "other");
   assert.equal(clientKind(null), "other");
+});
+
+test("replies keep one line per line; code blocks, inline code and tables are unchanged", () => {
+  const render = (text: string) => renderToStaticMarkup(createElement(Markdown, { remarkPlugins: [remarkGfm, remarkLineBreaks], skipHtml: true }, text));
+  assert.equal(render("1: red\n2: orange\n3: yellow"), "<p>1: red<br/>\n2: orange<br/>\n3: yellow</p>");
+  assert.equal(render("First paragraph.\n\nSecond."), "<p>First paragraph.</p>\n<p>Second.</p>", "Blank lines still separate paragraphs");
+  assert.match(render("```\nline one\nline two\n```"), /<code>line one\nline two\n<\/code>/, "Code blocks keep their own line breaks");
+  assert.equal(render("Use `a\nb` here"), "<p>Use <code>a b</code> here</p>", "Inline code is left alone");
+  assert.doesNotMatch(render("| a | b |\n| - | - |\n| 1 | 2 |"), /<br/, "Tables get no extra breaks");
+  assert.match(render("- one\n  still one\n- two"), /one<br\/>\nstill one/);
+});
+
+test("models show their catalogue name, or a readable one made from the id while the catalogue loads", () => {
+  const catalogue = [{ id: "gpt-6-luna", name: "GPT-6 Luna" }];
+  assert.equal(modelLabel("gpt-6-luna", catalogue), "GPT-6 Luna");
+  assert.equal(modelLabel("claude-haiku-5.5"), "Claude Haiku 5.5");
+  assert.equal(modelLabel("gpt-6.1-sol", []), "GPT-6.1 Sol");
+  assert.equal(modelLabel("gemini-4-neon"), "Gemini 4 Neon");
+  assert.equal(modelLabel("mai-code-2-flash"), "MAI Code 2 Flash");
 });

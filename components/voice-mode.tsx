@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Camera, CameraOff, Captions, CaptionsOff, LoaderCircle, Mic, MicOff, PhoneOff, RefreshCw, ScreenShare, Settings2, SwitchCamera, Volume2, X } from "lucide-react";
 import type { Model, VoiceStatus, VoiceStreamEvent } from "@/lib/contracts";
+import { modelLabel } from "@/lib/model-label";
 import {
   CHUNK_SAMPLES, FRAME_QUALITY, LineSplitter, MAX_CHUNK_SAMPLES, PAUSE_PRESETS, PRE_ROLL_MS, PcmQueue, RecentAudio, Resampler, VOICE_PREFERENCES_KEY,
   VOICE_SAMPLE_RATE, VOICE_SPEED, VoiceActivityDetector, localStamp, answerDelaySeconds, backoffMs, captionTail, chooseVoice, fitWithin, floatToPcm16,
@@ -1544,7 +1545,7 @@ export function VoiceMode(props: VoiceModeProps) {
 
   return <dialog ref={dialog} className="voice-mode" aria-label="Voice chat" data-phase={phase} onCancel={event => { event.preventDefault(); onClose(); }}>
     <header className="voice-top">
-      <div className="voice-title"><strong>Voice chat</strong><small>{current?.name || model}</small></div>
+      <div className="voice-title"><strong>Voice chat</strong><small>{current?.name || modelLabel(model)}</small></div>
       <button type="button" className="voice-icon" aria-label="Voice settings" title="Voice settings" aria-expanded={settings} aria-controls="voice-settings" onClick={() => setSettings(value => !value)}><Settings2 size={20} /></button>
     </header>
     <video ref={video} className={`voice-preview ${visual === "camera" && facing === "user" ? "mirrored" : ""}`} hidden={visual === "off"} playsInline muted autoPlay

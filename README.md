@@ -40,7 +40,7 @@ While the tunnel runs, a browser on this computer can still open **http://127.0.
 **Keeping the same link across app updates.** After changing code, rebuild and restart only the app; the tunnel keeps running, so the link stays the same:
 
 ```powershell
-npm run app:update      # waits for streaming replies, stops the app, builds, and starts it behind the same link
+npm run app:update      # waits for streaming replies, stops the app, backs up the database, builds, and starts it behind the same link
 npm run app:restart     # the same without rebuilding
 ```
 
@@ -535,7 +535,7 @@ Drafts are autosaved to their owned chat and flushed before chat/user switches. 
 
 The audit view records real actor ID, subject ID, action, object ID, time, outcome and a bounded outcome reason. It does not store prompt text, filenames/file contents, authentication tokens or password hashes. Audit records survive account deletion. Ordinary users cannot read the audit or administration endpoints.
 
-`npm run backup` creates a consistent SQLite snapshot and a content-free row-count/hash manifest in `.local\backups`. To verify that an additive migration preserved all original columns, run `node scripts/backup-db.mjs --verify "<path-to-preservation.json>"` before resuming user traffic. Role changes intentionally affect the added role column, not existing password/history fields.
+`npm run backup` creates a consistent SQLite snapshot (checked with SQLite's integrity check) and a content-free row-count/hash manifest in `.local\backups`. `npm run app:update` makes one too, as `release-…`, before every update (a new build can change the schema when it starts); it keeps the five newest of those and never removes other backups. If that backup fails, the update stops and the previous build starts again. To verify that an additive migration preserved all original columns, run `node scripts/backup-db.mjs --verify "<path-to-preservation.json>"` before resuming user traffic. Role changes intentionally affect the added role column, not existing password/history fields.
 
 ### Two-step verification (superuser)
 

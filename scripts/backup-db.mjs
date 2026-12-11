@@ -1,6 +1,6 @@
 import Database from "better-sqlite3";
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import env from "@next/env";
 
@@ -33,7 +33,13 @@ if (verify >= 0) {
     if (!matches) process.exitCode = 1;
   } finally { db.close(); }
 } else {
-  const directory = path.join(data, "backups", `superuser-${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}`);
+  // `--label release --keep 5` (npm run app:update): named for what made it, and only that kind's newest five are kept.
+  const option = name => { const index = process.argv.indexOf(name); return index >= 0 ? process.argv[index + 1] : undefined; };
+  const label = option("--label") ?? "superuser";
+  if (!/^[a-z]+$/.test(label)) throw new Error("--label takes lowercase letters only.");
+  const keep = option("--keep") === undefined ? undefined : Number(option("--keep"));
+  if (keep !== undefined && (!Number.isSafeInteger(keep) || keep < 1)) throw new Error("--keep takes a whole number of at least 1.");
+  const directory = path.join(data, "backups", `${label}-${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}`);
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const backupPath = path.join(directory, "model-chat.sqlite");
   const live = new Database(database, { readonly: true });
@@ -41,6 +47,8 @@ if (verify >= 0) {
   const snapshot = new Database(backupPath);
   try {
     snapshot.pragma("journal_mode = DELETE");
+    const integrity = snapshot.pragma("integrity_check", { simple: true });
+    if (integrity !== "ok") throw new Error(`The backup failed its integrity check (${integrity}); the database itself was not changed.`);
     const tables = snapshot.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(({ name }) => {
       const info = snapshot.pragma(`table_info(${quote(name)})`);
       const columns = info.map(column => column.name);
@@ -50,6 +58,12 @@ if (verify >= 0) {
     });
     const manifestPath = path.join(directory, "preservation.json");
     writeFileSync(manifestPath, JSON.stringify({ createdAt: new Date().toISOString(), backupPath, tables }, null, 2), { mode: 0o600 });
-    console.log(JSON.stringify({ backupPath, manifestPath, tables: tables.map(table => ({ name: table.name, rows: table.count })) }, null, 2));
+    console.log(JSON.stringify({ backupPath, manifestPath, integrity, tables: tables.map(table => ({ name: table.name, rows: table.count })) }, null, 2));
   } finally { snapshot.close(); chmodSync(backupPath, 0o600); }
+  if (keep !== undefined) {
+    // Older backups of this kind only (their names sort by time); other kinds, such as manual ones, are never removed.
+    const kind = readdirSync(path.join(data, "backups"), { withFileTypes: true })
+      .filter(entry => entry.isDirectory() && entry.name.startsWith(`${label}-`)).map(entry => entry.name).sort();
+    for (const old of kind.slice(0, Math.max(0, kind.length - keep))) rmSync(path.join(data, "backups", old), { recursive: true, force: true });
+  }
 }

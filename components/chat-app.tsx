@@ -4,6 +4,8 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { AppWindow, ArrowDown, ArrowRight, ArrowUp, AudioLines, BookOpen, Brain, ChevronDown, ChevronLeft, ChevronRight, Code2, Eye, FileText, FileX, FolderOpen, Globe, Image as ImageIcon, Layers, Leaf, LoaderCircle, LogOut, Menu, MessageSquare, Mic, Moon, PanelLeft, PanelRight, Pencil, Plus, RefreshCw, Settings2, ShieldCheck, Smartphone, Square, SquarePen, Sun, Telescope, Trash2, Volume2, X } from "lucide-react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { remarkLineBreaks } from "@/lib/markdown-breaks";
+import { modelLabel } from "@/lib/model-label";
 import { FILE_ACCEPT, LIMITS, type Attachment, type Chat, type ChatDetail, type Message, type Model, type ReadAloudEvent, type StreamEvent, type VoiceStatus, type WebSource } from "@/lib/contracts";
 import { dictationConstructor, voiceError, type Dictation, type VoiceWindow } from "@/lib/voice";
 import { DEMOS, type DemoId } from "@/lib/demos";
@@ -110,7 +112,7 @@ function IconButton({ label, children, ...props }: React.ButtonHTMLAttributes<HT
   return <button type="button" className="icon-button" aria-label={label} title={label} {...props}>{children}</button>;
 }
 function Md({ text }: { text: string }) {
-  return <Markdown remarkPlugins={[remarkGfm]} skipHtml disallowedElements={["img"]} components={{
+  return <Markdown remarkPlugins={[remarkGfm, remarkLineBreaks]} skipHtml disallowedElements={["img"]} components={{
     a: ({ href, children }) => <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>,
   }}>{text}</Markdown>;
 }
@@ -1796,7 +1798,7 @@ export function ChatApp() {
                 const open = expanded.has(item.id);
                 if (editing?.id === item.id) return <article key={item.id} data-message-id={item.id} className="message user editing" aria-label="Your message, being edited">
                   <EditBox text={editing.text} files={files} keep={editing.keep} disabled={editBlocked} code={Boolean(codeChat)} research={Boolean(reply?.research) && researchAvailable}
-                    modelLabel={`${currentModel?.name || selectedModel}${thinkingLevel ? ` · ${THINKING_LABELS[thinkingLevel as ThinkingLevel] || thinkingLevel}` : ""}`}
+                    modelLabel={`${modelLabel(selectedModel, models)}${thinkingLevel ? ` · ${THINKING_LABELS[thinkingLevel as ThinkingLevel] || thinkingLevel}` : ""}`}
                     onChange={(text, keep) => setEditing({ id: item.id, text, keep })} onCancel={() => setEditing(null)}
                     onSend={() => void send(undefined, false, { id: item.id, content: editing.text, keep: editing.keep, research: Boolean(reply?.research) && researchAvailable })} />
                 </article>;
@@ -1821,7 +1823,7 @@ export function ChatApp() {
               return <article key={item.id} data-message-id={item.id} className={`message assistant ${streaming ? "streaming" : ""}`} aria-label="Assistant message">
                 <span className="reply-mark" aria-hidden="true"><Leaf size={14} /></span>
                 <div className="reply-body">
-                  <div className="reply-meta"><span className="model-tag">{models.find(m => m.id === item.model)?.name || item.model}</span>{item.voice && <span className="voice-mark" role="img" aria-label="Spoken" title="Spoken in voice chat"><Mic size={13} aria-hidden="true" /></span>}{item.thinking && <span className="thinking-tag" title="Thinking level for this reply">{THINKING_LABELS[item.thinking as ThinkingLevel] || item.thinking}</span>}{item.contextNote && <span className="context-note" title={`${item.contextNote}. The full history stays saved and shown here; the model saw a summary of the older messages, passages from them that match your message, and the latest messages in full.`}><Layers size={12} aria-hidden="true" />Earlier messages summarised</span>}<time className="hover-time" dateTime={new Date(item.createdAt).toISOString()}>{time}</time></div>
+                  <div className="reply-meta"><span className="model-tag" title={item.model}>{modelLabel(item.model, models)}</span>{item.voice && <span className="voice-mark" role="img" aria-label="Spoken" title="Spoken in voice chat"><Mic size={13} aria-hidden="true" /></span>}{item.thinking && <span className="thinking-tag" title="Thinking level for this reply">{THINKING_LABELS[item.thinking as ThinkingLevel] || item.thinking}</span>}{item.contextNote && <span className="context-note" title={`${item.contextNote}. The full history stays saved and shown here; the model saw a summary of the older messages, passages from them that match your message, and the latest messages in full.`}><Layers size={12} aria-hidden="true" />Earlier messages summarised</span>}<time className="hover-time" dateTime={new Date(item.createdAt).toISOString()}>{time}</time></div>
                   {item.research && <ResearchCard research={item.research} deciding={researchDeciding === item.research.id} onStart={plan => void startResearchRun(item.research!.id, plan)} onCancel={() => void stop()} />}
                   {item.reasoning && <Thinking text={item.reasoning} live={streaming && !item.content} open={openThinking.has(item.id)} onToggle={() => toggleThinking(item.id)} />}
                   {codeChat && <div className="code-cards">{(detail!.codeEvents || []).filter(event => event.messageId === item.id).map(event =>

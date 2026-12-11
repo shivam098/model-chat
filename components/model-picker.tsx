@@ -3,6 +3,7 @@
 import { useEffect, useId, useRef, useState, type CSSProperties } from "react";
 import { Brain, Check, ChevronDown, Eye } from "lucide-react";
 import type { Model } from "@/lib/contracts";
+import { modelLabel } from "@/lib/model-label";
 import { nearestLevel, orderedLevels, THINKING_LABELS, type ThinkingLevel } from "@/lib/thinking";
 
 const SHORT: Record<ThinkingLevel, string> = { none: "Off", low: "Low", medium: "Medium", high: "High", xhigh: "X-High", max: "Max" };
@@ -23,7 +24,7 @@ export function ModelPicker({ models, value, thinking, disabled, loading, onMode
   const current = models.find(model => model.id === value);
   const levels = orderedLevels(current?.levels);
   const level = nearestLevel(current?.levels, thinking);
-  const name = current?.name || (loading ? value || "Connecting…" : value ? `${value} (unavailable)` : "No models");
+  const name = current?.name || (loading ? (value ? modelLabel(value) : "Connecting…") : value ? `${modelLabel(value)} (unavailable)` : "No models");
   useEffect(() => {
     if (!open) return;
     // The message box scrolls, so the menu is fixed to the viewport just above the button, never taller than the room there

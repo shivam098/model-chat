@@ -413,6 +413,14 @@ Register-ScheduledTask -TaskName $env:MC_TASK -Action $action -Trigger @($repeat
   if (app?.foreign) throw new Error("A local-only app server is running on this data directory. Stop it (Ctrl+C) first.");
   if (app) { await waitForIdle(); await stopApp(app); }
   if (process.argv.includes("--build")) {
+    // A new build can change the database's schema when it starts, so every update first backs the database up (while nothing writes
+    // to it). If that fails, the app starts again unchanged.
+    console.log("Backing up the database before the update...");
+    const backup = spawnSync(process.execPath, ["scripts/backup-db.mjs", "--label", "release", "--keep", "5"], { stdio: "inherit" });
+    if (backup.status !== 0) {
+      console.log(`App restarted unchanged (pid ${await startApp()}).`);
+      throw new Error("The database backup failed, so the update wasn't applied. The app is running the previous build; fix the backup and run npm run app:update again.");
+    }
     // Build only while the app is stopped: next build replaces .next, which a running server reads from.
     console.log("Building the app; the link stays the same but the site is unavailable until the build finishes...");
     const buildEnv = { ...process.env };
