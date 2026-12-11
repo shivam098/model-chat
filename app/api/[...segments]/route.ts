@@ -14,7 +14,7 @@ import { browserAvailability, openBrowser, type BrowserSession, type ReplyBindin
 import { browserInstruction, createBrowserTools } from "@/lib/browser/tools";
 import { browserAudit, handleBrowserApi } from "@/lib/browser/routes";
 import { INSTALL_BRAVE } from "@/lib/browser/brave";
-import { prepareImageTurn } from "@/lib/image-turn";
+import { prepareImageTurn, type TurnOptions } from "@/lib/image-turn";
 import { chooseSummaryModel } from "@/lib/condense";
 import { codeToolInstruction, createCodeTool, previewMatches } from "@/lib/code-tool";
 import { SourceLog, createReaderTools, readerInstruction } from "@/lib/reader-tools";
@@ -30,7 +30,8 @@ import { discardPrewarm, discardSessionPrewarms, prewarm, takePrewarmed, type Pr
 import { accepted, Speculation } from "@/lib/voice/speculation";
 import { VOICE_STYLE } from "@/lib/voice/speech-text";
 import { voiceTurn } from "@/lib/voice/turn";
-import { createChatStream, followReply, stopReply, stopSessionReplies, hasSessionReply, type StreamSecurity } from "@/lib/stream";
+import { createChatStream, followReply, stopReply, stopSessionReplies, hasSessionReply, type FileWait, type StreamSecurity } from "@/lib/stream";
+import { isImageName } from "@/lib/file-wait";
 import { disposeCodeChat, handleCodeApi, handleCodeMessage } from "@/lib/coding/routes";
 import { hasCodeSession } from "@/lib/coding/agent";
 import { tunnelMode } from "@/lib/config";
@@ -48,6 +49,17 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 const parsingState = globalThis as typeof globalThis & { modelChatTransfers?: Map<string, number> };
 const parsing = parsingState.modelChatTransfers ||= new Map();
+/** Most files one request can start at once (a selection of photos, for example). */
+const START_BATCH = 200;
+/** Most files one message can carry (sent with it, or kept by a new version of it). */
+const MESSAGE_FILES = 2000;
+type StartedBatch = { fileIds: (string | null)[]; errors: (string | null)[]; partBytes: number };
+/**
+ * Batches of files being started, by the page's batch id, so the same start arriving twice at once is handled once. A start repeated
+ * later (its answer was lost; the page tried again, perhaps much later) finds its files by the batch id saved with them.
+ */
+const startState = globalThis as typeof globalThis & { modelChatStarts?: Map<string, Promise<StartedBatch>> };
+const startingBatches = startState.modelChatStarts ||= new Map();
 function transferSlot(userId: string) {
   if ((parsing.get(userId) || 0) >= LIMITS.transfersPerUser || [...parsing.values()].reduce((sum, value) => sum + value, 0) >= LIMITS.transfersPerApp) {
     throw new AppError(429, "All file-transfer slots are busy. This upload can retry shortly.");
@@ -231,15 +243,45 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
       if (body.browser && ctx.delegationId) { guard.record(ctx, "browser.request", chatId, "denied", "acting", true); throw new AppError(403, "The browser isn't available while acting as another user."); }
       if (body.browser && !browserAvailability().available) throw new AppError(503, INSTALL_BRAVE);
       store.assertIdle(user.id, chatId);
-      store.contextFiles(user.id, chatId, body.fileIds);
+      // Files still uploading or processing (or ones that failed) don't hold the message back: the reply waits for them on the host
+      // and then answers with the ones that arrived, naming the rest. Voice turns only carry files that are already ready.
+      const carried = body.editOf ? [...new Set(body.keepFileIds)] : [];
+      const turnFiles = [...body.fileIds, ...carried.filter(id => !body.fileIds.includes(id))];
+      const states = store.fileStates(chatId, turnFiles);
+      const waitingFiles = !planned && states.some(state => state.status && state.status !== "ready");
+      if (waitingFiles) store.assertSendable(user.id, chatId, body.fileIds);
+      else store.contextFiles(user.id, chatId, body.fileIds);
       const models = await listModels();
       guard.check(ctx);
       const model = models.find(m => m.id === body.model);
       if (!model) throw new AppError(400, "That model is no longer available. Refresh the model list and select another.");
+      const maxImages = model.capabilities.limits.vision?.max_prompt_images ?? 0;
+      if (waitingFiles && states.some(state => isImageName(state.name, state.mimeType === "application/octet-stream" ? null : state.mimeType))
+        && (!model.capabilities.supports.vision || !Number.isSafeInteger(maxImages) || maxImages < 1)) {
+        throw new AppError(400, "The selected files include images or video frames. Choose a vision-capable model; nothing has been sent.");
+      }
       const edit = body.editOf ? { editOf: body.editOf, keepFileIds: body.keepFileIds } : undefined;
-      const turn = prepareImageTurn(store, user.id, chatId, body.content, body.fileIds, model, runCopilotReply,
-        (id, outcome, reason) => guard.record(ctx, "image.analysis", id, outcome, reason, true), body.thinking,
-        { ...edit, summaryModel: chooseSummaryModel(models, model), record: (action, id, outcome, reason) => guard.record(ctx, action, id, outcome, reason, true) });
+      const audit = (id: string, outcome: "allowed" | "denied" | "error", reason: string) => guard.record(ctx, "image.analysis", id, outcome, reason, true);
+      // Photos that couldn't be looked at are named on the reply too. A spoken turn doesn't first finish an earlier message's photos.
+      const turnOptions: TurnOptions = {
+        summaryModel: chooseSummaryModel(models, model), record: (action, id, outcome, reason) => guard.record(ctx, action, id, outcome, reason, true),
+        onSkipped: (_images, notice, reply) => reply.onFilesNote?.(notice), resume: !planned?.voice,
+      };
+      let turn: ReturnType<typeof prepareImageTurn> = waitingFiles
+        ? { prompt: "", runner: async () => { throw new AppError(409, "This reply's files haven't arrived yet."); } } as unknown as ReturnType<typeof prepareImageTurn>
+        : prepareImageTurn(store, user.id, chatId, body.content, body.fileIds, model, runCopilotReply, audit, body.thinking, { ...edit, ...turnOptions });
+      // Once the files are in: the request is worked out as for a message carrying exactly the ones that arrived (as an edit of the
+      // message just saved, so its history is the conversation before it). The others are named to the model and on the reply.
+      const waitFor: FileWait | undefined = waitingFiles ? {
+        fileIds: turnFiles,
+        build: (started, ready, left) => {
+          guard.check(ctx);
+          turn = prepareImageTurn(store, user.id, chatId, body.content, [], model, runCopilotReply, audit, body.thinking,
+            { ...turnOptions, editOf: started.user.id, keepFileIds: ready, missingFiles: left.map(file => ({ name: file.name,
+              status: file.reason === "failed" ? "didn't arrive (its upload or processing failed); tell the user it isn't covered" : "left out before it arrived; tell the user it isn't covered" })) });
+          return turn;
+        },
+      } : undefined;
       const sandbox = sandboxConfig();
       // Decided on the server for this turn: the owner's own chats by default, never while acting as another user.
       const web = planned ? planned.plan.web : webSearchStatus(ctx, guard).enabled;
@@ -334,7 +376,7 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
       // Starts it as the chat's reply: with its own runner, or (voice mode) one adopting the reply started speculatively at the pause.
       // It runs on even if the browser goes away; `stop` (voice mode's interruption) ends it, as does Stop in the chat.
       const stream = (run: ReplyRunner = runner, stop?: AbortSignal) => createChatStream(store, user.id, chatId, body.content, body.model, body.fileIds, turn.prompt, run, stop,
-        editSecurity(edit?.editOf), undefined, { thinking: replyReasoningEffort(model, body.thinking) ?? null, edit, voice: Boolean(planned?.voice) });
+        editSecurity(edit?.editOf), undefined, { thinking: replyReasoningEffort(model, body.thinking) ?? null, edit, voice: Boolean(planned?.voice), waitFor });
       return { prompt: turn.prompt, runner, stream, model };
     };
     // A reply's plan (its tools, web search and thinking level), worked out when the user starts speaking (voice mode) or typing, so
@@ -449,7 +491,7 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
       return Response.json({ chat: store.chat(user.id, chatId), messages, attachments: store.attachments(user.id, chatId),
         ...(chat.mode === "code" ? { codeEvents: store.codeEvents(user.id, chatId), codeLive: hasCodeSession(chatId) } : {}) });
     }
-    const editFields = { editOf: z.uuid().optional(), keepFileIds: z.array(z.uuid()).max(100).default([]) };
+    const editFields = { editOf: z.uuid().optional(), keepFileIds: z.array(z.uuid()).max(MESSAGE_FILES).default([]) };
     if (s.length === 3 && s[2] === "messages" && method === "POST" && chat.mode === "code") return await handleCodeMessage(request, ctx, guard, store, chatId, editSecurity, streamSecurity);
     // Deep research: drafting a plan, then starting it. Both need web search for this account and are refused while acting.
     if (s.length === 3 && s[2] === "research" && method === "POST") {
@@ -486,7 +528,9 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
     // Text chat: the session started when typing began (see prewarm) serves this message if its chat, model, thinking and web still match.
     const prewarmOwner = `${ctx.sessionId}:${user.id}`;
     const startReply = async (body: ReplyRequest) => {
-      if (body.browser) { discardPrewarm(prewarmOwner); return (await buildReply(chatId, body)).stream(); }
+      // A reply that waits for its files (they may take many minutes to arrive) doesn't hold a Copilot session started early.
+      const arriving = store.fileStates(chatId, [...body.fileIds, ...(body.editOf ? body.keepFileIds : [])]).some(state => state.status && state.status !== "ready");
+      if (body.browser || arriving) { discardPrewarm(prewarmOwner); return (await buildReply(chatId, body)).stream(); }
       const prewarmed = await takePrewarmed(prewarmOwner, planKey(chatId, body.model, body.thinking, webSearchStatus(ctx, guard).enabled));
       try { return (await buildReply(chatId, body, prewarmed && { plan: prewarmed.plan, prepared: prewarmed.session })).stream(); }
       catch (error) { void prewarmed?.session.close(); throw error; }
@@ -499,12 +543,18 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
       const web = webSearchStatus(ctx, guard).enabled;
       return Response.json({ started: prewarm(prewarmOwner, planKey(chatId, model.id, body.thinking, web), () => startPlanned(chatId, model, body.thinking, true)) });
     }
+    // "Start without them": a sent message's files that haven't arrived are left out, and its waiting reply starts with the rest.
+    if (s.length === 5 && s[2] === "messages" && s[4] === "leave-out" && method === "POST") {
+      const messageId = z.uuid().parse(s[3]);
+      const count = run("file.leave_out", messageId, () => store.leaveOutPending(user.id, chatId, messageId));
+      return Response.json({ leftOut: count });
+    }
     if (s.length === 3 && s[2] === "messages" && method === "POST") {
       const body = await readJson(request, z.object({
         content: z.string().trim().min(1, "Write a message first.").max(LIMITS.inputCharacters),
         model: z.string().min(1).max(128),
         thinking: z.enum(THINKING_LEVELS).optional(),
-        fileIds: z.array(z.uuid()).default([]),
+        fileIds: z.array(z.uuid()).max(MESSAGE_FILES).default([]),
         // The message box's Browser switch: this reply may use the account's own Brave.
         browser: z.boolean().default(false),
         ...editFields,
@@ -608,11 +658,45 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
       return Response.json(run("file.list", chatId, () => ({ attachments: store.attachments(user.id, chatId) })));
     }
     if (s.length === 4 && s[2] === "files" && s[3] === "start" && method === "POST") {
-      const input = await readJson(request, z.object({ name: z.string().max(160), size: z.number().int().positive().max(Number.MAX_SAFE_INTEGER) }).strict());
-      const extension = validateFileName(input.name);
-      await requireDiskCapacity(input.size);
-      const fileId = run("file.upload.begin", null, () => uploads.create(ctx, chatId, input.name, extension, input.size), id => id);
-      return Response.json({ fileId, partBytes: UPLOAD_PART_BYTES }, { status: 201 });
+      const single = z.object({ name: z.string().max(160), size: z.number().int().positive().max(Number.MAX_SAFE_INTEGER) }).strict();
+      const item = z.object({ name: z.string().max(1000), size: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER) }).strict();
+      const input = await readJson(request, z.union([single, z.object({ batchId: z.uuid().optional(), files: z.array(item).min(1).max(START_BATCH) }).strict()]));
+      if (!("files" in input)) {
+        const extension = validateFileName(input.name);
+        await requireDiskCapacity(input.size);
+        const fileId = run("file.upload.begin", null, () => uploads.create(ctx, chatId, input.name, extension, input.size), id => id);
+        return Response.json({ fileId, partBytes: UPLOAD_PART_BYTES }, { status: 201 });
+      }
+      // A whole selection at once (for example 100 photos), so each has its place in the chat (and can be sent) before any bytes move.
+      // Each file is checked on its own: one that can't be uploaded (its type, its name, empty) gets its reason; the others start.
+      const batchId = input.batchId;
+      const key = batchId ? `${user.id}:${ctx.sessionId}:${chatId}:${batchId}` : undefined;
+      const concurrent = key ? startingBatches.get(key) : undefined;
+      if (concurrent) return Response.json(await concurrent, { status: 201 });
+      const result = (async (): Promise<StartedBatch> => {
+        const checked = input.files.map((file): { extension: string } | { error: string } => {
+          try {
+            if (!file.size) throw new AppError(400, "This file is empty.");
+            return { extension: validateFileName(file.name) };
+          } catch (error) { return { error: error instanceof AppError ? error.message : "This file can't be uploaded." }; }
+        });
+        const earlier = batchId ? uploads.batchFiles(ctx, chatId, batchId) : new Map<number, string>();
+        if (earlier.size) {
+          return { fileIds: input.files.map((_, index) => earlier.get(index) ?? null), partBytes: UPLOAD_PART_BYTES,
+            errors: checked.map((check, index) => "error" in check ? check.error : earlier.has(index) ? null : "This file was removed.") };
+        }
+        await requireDiskCapacity(input.files.reduce((sum, file, index) => sum + ("extension" in checked[index] ? file.size : 0), 0));
+        const fileIds: (string | null)[] = [];
+        try {
+          for (const [index, file] of input.files.entries()) {
+            const check = checked[index];
+            fileIds.push("extension" in check ? run("file.upload.begin", null, () => uploads.create(ctx, chatId, file.name, check.extension, file.size, batchId ? { id: batchId, index } : undefined), id => id) : null);
+          }
+        } catch (error) { for (const id of fileIds) if (id) uploads.discardIncomplete(id); throw error; }
+        return { fileIds, errors: checked.map(check => "error" in check ? check.error : null), partBytes: UPLOAD_PART_BYTES };
+      })();
+      if (key) { startingBatches.set(key, result); void result.catch(() => undefined).finally(() => startingBatches.delete(key)); }
+      return Response.json(await result, { status: 201 });
     }
     if (s.length === 6 && s[2] === "files" && s[4] === "parts" && method === "POST") {
       const release = transferSlot(user.id);
@@ -629,12 +713,14 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
         return Response.json({ received: true });
       } finally { release(); }
     }
-    if (s.length === 5 && s[2] === "files" && ["complete", "retry", "cancel"].includes(s[4]) && method === "POST") {
+    if (s.length === 5 && s[2] === "files" && ["complete", "retry", "cancel", "abandon"].includes(s[4]) && method === "POST") {
       const fileId = z.uuid().parse(s[3]);
       store.fileText(user.id, chatId, fileId);
       run(`file.${s[4]}`, fileId, () => {
         if (s[4] === "complete") { uploads.assertUploader(ctx, fileId); uploads.enqueue(fileId); }
         else if (s[4] === "retry") uploads.retry(ctx, chatId, fileId);
+        // The page gave up on this upload after retrying: it is marked failed, so a reply waiting for it goes ahead and names it.
+        else if (s[4] === "abandon") { uploads.assertUploader(ctx, fileId); uploads.abandon(chatId, fileId); }
         else uploads.cancel(ctx, chatId, fileId);
       });
       startFileJobs(store).tick();

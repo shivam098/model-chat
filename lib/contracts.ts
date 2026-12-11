@@ -2,8 +2,8 @@ export const LIMITS = {
   fileBytes: 5 * 1024 * 1024,
   videoFrames: 4,
   videoFrameBytes: 512 * 1024,
-  transfersPerUser: 3,
-  transfersPerApp: 6,
+  transfersPerUser: 6,
+  transfersPerApp: 12,
   fileCharacters: 30_000,
   chatFileCharacters: 60_000,
   /** A message can be a long paste (about 33k tokens); the request is still checked against the chosen model's window. */
@@ -74,6 +74,8 @@ export interface Message {
   contextNote?: string;
   /** A spoken turn from voice mode: the user message is the transcript (no audio is kept), and its reply was spoken. */
   voice?: boolean;
+  /** On a reply that went ahead without some of its message's files (they never arrived, failed or were left out): which ones. */
+  filesNote?: string;
 }
 export interface WebSource { url: string; title: string; cited?: boolean }
 export type ResearchState = "planning" | "awaiting_start" | "running" | "writing" | "complete" | "cancelled" | "error";
@@ -142,14 +144,17 @@ export interface Model {
 export type StreamEvent =
   | { type: "start"; user: Message; assistant: Message }
   /** Rejoining a reply that is still running (POST /api/chats/:chatId/live): the turn as it is now; later events follow. */
-  | { type: "resume"; user: Message; assistant: Message; stage: string }
+  | { type: "resume"; user: Message; assistant: Message; stage: string; waiting?: boolean }
   | { type: "delta"; text: string }
   | { type: "replace"; text: string }
   | { type: "reasoning"; text: string; replace?: boolean }
   | { type: "code"; event: CodeEvent }
   | { type: "web"; searching: boolean; searches: number; sources: WebSource[] }
-  | { type: "progress"; stage: string }
+  /** `waiting`: the reply is waiting for its message's files to arrive (they can be left out; see POST .../messages/:id/leave-out). */
+  | { type: "progress"; stage: string; waiting?: boolean }
   | { type: "context"; note: string }
+  /** The reply goes ahead without some of its message's files (Message.filesNote). */
+  | { type: "files"; note: string }
   | { type: "attachments" }
   | { type: "done"; message: Message }
   | { type: "error"; error: string };

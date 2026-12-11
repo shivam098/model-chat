@@ -10,6 +10,7 @@ import { installUploadSchema, fileTextPage, fileContextExcerpt } from "./upload-
 import { MediaStore, hashFileSync, installMediaSchema, legacyBytes, temporaryMediaRoot } from "./media-store";
 import { IMAGE_STAGE } from "./contracts";
 import type { SavedSummary } from "./condense";
+import type { FileState } from "./file-wait";
 
 export type FileRecord = Attachment & { text: string; bytes: Buffer };
 type FileMeta = Pick<Attachment, "id" | "chatId" | "messageId" | "name" | "size" | "mimeType"> & { storagePath: string | null; contentHash: string | null };
@@ -164,6 +165,8 @@ export class Store {
     if (!messageColumns.some(column => column.name === "contextNote")) db.exec("ALTER TABLE app_message ADD COLUMN contextNote TEXT");
     // A turn spoken in voice mode (its user message is the transcript; no audio is stored).
     if (!messageColumns.some(column => column.name === "voice")) db.exec("ALTER TABLE app_message ADD COLUMN voice INTEGER NOT NULL DEFAULT 0");
+    // On a reply that went ahead without some of its message's files: which ones (they never arrived, failed or were left out).
+    if (!messageColumns.some(column => column.name === "filesNote")) db.exec("ALTER TABLE app_message ADD COLUMN filesNote TEXT");
     // Attachments carried from an edited message to its new version (the file itself stays bound to the message that first sent it).
     db.exec(`CREATE TABLE IF NOT EXISTS app_file_link (
         fileId TEXT NOT NULL REFERENCES app_file(id) ON DELETE CASCADE,
@@ -332,6 +335,7 @@ export class Store {
       const item: Message = { ...row, ...(research.has(row.id) ? { research: research.get(row.id) } : {}) };
       if (item.thinking == null) delete item.thinking;
       if (item.contextNote == null) delete item.contextNote;
+      if (item.filesNote == null) delete item.filesNote;
       if (item.voice) item.voice = true; else delete item.voice;
       const siblings = row.role === "user" ? versions.get(row.parentId ?? "") : undefined;
       if (siblings && siblings.length > 1) item.siblings = siblings;
@@ -397,6 +401,32 @@ export class Store {
     this.chat(userId, chatId);
     this.db.prepare("INSERT INTO app_context_summary(id,chatId,throughMessageId,covers,content,model,createdAt) SELECT ?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM app_message WHERE id=? AND chatId=?)")
       .run(randomUUID(), chatId, summary.throughMessageId, summary.covers, summary.content, summary.model, summary.createdAt, summary.throughMessageId, chatId);
+  }
+  setFilesNote(userId: string, chatId: string, messageId: string, note: string) {
+    this.chat(userId, chatId);
+    this.db.prepare("UPDATE app_message SET filesNote=? WHERE id=? AND chatId=? AND role='assistant' AND status='streaming'").run(note.slice(0, 2000), messageId, chatId);
+  }
+  /**
+   * Where a waiting reply's files are (see createChatStream's waitFor): their upload or processing state and bytes received so far.
+   * A file deleted meanwhile is simply absent. Files from before background processing have no job and count as ready.
+   */
+  fileStates(chatId: string, ids: string[]): FileState[] {
+    if (!ids.length) return [];
+    return this.db.prepare(`SELECT f.id,f.name,f.size,f.mimeType,j.status,j.error,j.progress FROM app_file f LEFT JOIN app_file_job j ON j.fileId=f.id
+      WHERE f.chatId=? AND f.id IN (${ids.map(() => "?").join(",")})`).all(chatId, ...ids) as FileState[];
+  }
+  /**
+   * Leaves a sent message's files that haven't arrived yet out of its reply: their uploads and processing stop (as Cancel does),
+   * so a reply waiting for them goes ahead with the rest and names them. Returns how many were left out.
+   */
+  leaveOutPending(userId: string, chatId: string, messageId: string) {
+    this.chat(userId, chatId);
+    const message = this.db.prepare("SELECT role FROM app_message WHERE id=? AND chatId=?").get(messageId, chatId) as { role: string } | undefined;
+    if (message?.role !== "user") throw new AppError(404, "Message not found.");
+    const ids = this.messageFileIds(chatId, messageId);
+    if (!ids.length) return 0;
+    return this.db.prepare(`UPDATE app_file_job SET status='cancelled',stage='Left out of the reply',error=NULL,updatedAt=?
+      WHERE status IN ('uploading','queued','processing') AND fileId IN (${ids.map(() => "?").join(",")})`).run(Date.now(), ...ids).changes;
   }
   setContextNote(userId: string, chatId: string, messageId: string, note: string) {
     this.chat(userId, chatId);
@@ -492,6 +522,18 @@ export class Store {
     this.media.dropUpload(fileId);
     this.media.scheduleIndex();
   }
+  /** Files a message can take while they may still be arriving: this chat's own, not yet sent with another message. */
+  assertSendable(userId: string, chatId: string, fileIds: string[]) {
+    this.chat(userId, chatId);
+    if (new Set(fileIds).size !== fileIds.length) throw new AppError(400, "Repeated file IDs are not allowed.");
+    const rows = this.fileStates(chatId, fileIds);
+    for (const id of fileIds) {
+      if (!rows.some(row => row.id === id)) throw new AppError(404, "File not found.");
+    }
+    const sent = fileIds.length ? this.db.prepare(`SELECT 1 FROM app_file WHERE chatId=? AND messageId IS NOT NULL AND id IN (${fileIds.map(() => "?").join(",")})`).get(chatId, ...fileIds) : undefined;
+    if (sent) throw new AppError(400, "This file has already been sent.");
+    return rows;
+  }
   contextFiles(userId: string, chatId: string, pendingIds: string[], query = "", totalBudget: number = LIMITS.chatFileCharacters, scope?: FileScope) {
     const attachments = this.attachments(userId, chatId);
     for (const id of pendingIds) {
@@ -573,8 +615,9 @@ export class Store {
    * Starts a turn on the branch shown. With `edit`, the new message is another version of `edit.editOf` (same place in the conversation);
    * the old version and everything after it stay saved on their own branch. Kept attachments of the old version come along.
    */
-  beginTurn(userId: string, chatId: string, content: string, model: string, fileIds: string[], thinking?: string | null, edit?: { editOf: string; keepFileIds?: string[] }, voice = false) {
-    const turn = this.startTurn(userId, chatId, content, model, fileIds, thinking, edit, voice);
+  /** `waiting`: the turn's files may still be uploading or processing; its reply waits for them (see createChatStream's waitFor). */
+  beginTurn(userId: string, chatId: string, content: string, model: string, fileIds: string[], thinking?: string | null, edit?: { editOf: string; keepFileIds?: string[] }, voice = false, waiting = false) {
+    const turn = this.startTurn(userId, chatId, content, model, fileIds, thinking, edit, voice, waiting);
     // The first message names the chat, so its media folder (named "New chat" if files came first) follows.
     this.syncFolderAfterCommit(chatId);
     return turn;
@@ -584,10 +627,11 @@ export class Store {
     if (this.db.inTransaction) setImmediate(() => this.media.syncChat(chatId));
     else this.media.syncChat(chatId);
   }
-  private startTurn(userId: string, chatId: string, content: string, model: string, fileIds: string[], thinking?: string | null, edit?: { editOf: string; keepFileIds?: string[] }, voice = false) {
+  private startTurn(userId: string, chatId: string, content: string, model: string, fileIds: string[], thinking?: string | null, edit?: { editOf: string; keepFileIds?: string[] }, voice = false, waiting = false) {
     return this.db.transaction(() => {
       this.assertIdle(userId, chatId);
-      this.contextFiles(userId, chatId, fileIds);
+      if (waiting) this.assertSendable(userId, chatId, fileIds);
+      else this.contextFiles(userId, chatId, fileIds);
       if ((this.db.prepare("SELECT count(*) AS n FROM app_message WHERE chatId=?").get(chatId) as { n: number }).n >= LIMITS.messagesPerChat) throw new AppError(400, "This chat has reached 100 turns. Start a new chat.");
       let parentId: string | null;
       const keep = [...new Set(edit?.keepFileIds ?? [])];

@@ -46,21 +46,25 @@ export function installUploadSchema(db: Database.Database) {
       mimeType TEXT NOT NULL, bytes BLOB NOT NULL
     );
   `);
+  // The selection (batch) an upload was started with and its place in it, so a start the page repeats gets the same files back.
+  const jobColumns = db.prepare("PRAGMA table_info(app_file_job)").all() as { name: string }[];
+  if (!jobColumns.some(column => column.name === "batchId")) db.exec("ALTER TABLE app_file_job ADD COLUMN batchId TEXT; ALTER TABLE app_file_job ADD COLUMN batchIndex INTEGER");
+  db.exec("CREATE INDEX IF NOT EXISTS app_file_job_batch ON app_file_job(batchId) WHERE batchId IS NOT NULL");
 }
 export class UploadStore {
   constructor(public store: Store) {}
   job(fileId: string) {
     return this.store.db.prepare("SELECT * FROM app_file_job WHERE fileId=?").get(fileId) as FileJob | undefined;
   }
-  create(context: AccessContext, chatId: string, name: string, extension: string, expectedSize = 0) {
+  create(context: AccessContext, chatId: string, name: string, extension: string, expectedSize = 0, batch?: { id: string; index: number }) {
     this.store.chat(context.subject.id, chatId);
     const id = randomUUID();
     const now = Date.now();
     this.store.db.transaction(() => {
       this.store.db.prepare("INSERT INTO app_file(id,chatId,messageId,name,size,characters,notes,text,bytes,createdAt,mimeType) VALUES (?,?,NULL,?,0,0,'Uploading','',x'',?,'application/octet-stream')")
         .run(id, chatId, name, now);
-      this.store.db.prepare("INSERT INTO app_file_job(fileId,actorId,subjectId,sessionId,delegationId,extension,status,stage,createdAt,updatedAt,expectedSize) VALUES (?,?,?,?,?,?,'uploading','Receiving upload',?,?,?)")
-        .run(id, context.actor.id, context.subject.id, context.sessionId, context.delegationId, extension, now, now, expectedSize);
+      this.store.db.prepare("INSERT INTO app_file_job(fileId,actorId,subjectId,sessionId,delegationId,extension,status,stage,createdAt,updatedAt,expectedSize,batchId,batchIndex) VALUES (?,?,?,?,?,?,'uploading','Receiving upload',?,?,?,?,?)")
+        .run(id, context.actor.id, context.subject.id, context.sessionId, context.delegationId, extension, now, now, expectedSize, batch?.id ?? null, batch?.index ?? null);
     })();
     try { this.store.media.beginUpload(id); }
     catch (error) {
@@ -117,6 +121,12 @@ export class UploadStore {
       throw error;
     }
     this.store.media.scheduleIndex();
+  }
+  /** Files this workspace already started in a chat with this batch id, by their place in the batch (a repeated start). */
+  batchFiles(context: AccessContext, chatId: string, batchId: string) {
+    const rows = this.store.db.prepare("SELECT j.fileId,j.batchIndex FROM app_file_job j JOIN app_file f ON f.id=j.fileId WHERE j.batchId=? AND j.actorId=? AND j.subjectId=? AND j.sessionId=? AND f.chatId=?")
+      .all(batchId, context.actor.id, context.subject.id, context.sessionId, chatId) as { fileId: string; batchIndex: number }[];
+    return new Map(rows.map(row => [row.batchIndex, row.fileId]));
   }
   assertUploader(context: AccessContext, fileId: string) {
     const job = this.job(fileId);
@@ -193,6 +203,12 @@ export class UploadStore {
     if (!job?.completeUpload || !["failed", "cancelled"].includes(job.status)) throw new AppError(409, "Only a completely uploaded failed or cancelled file can be retried.");
     this.store.db.prepare("UPDATE app_file_job SET actorId=?,subjectId=?,sessionId=?,delegationId=?,status='queued',stage='Queued for retry',error=NULL,progress=0,lease=NULL,updatedAt=? WHERE fileId=?")
       .run(context.actor.id, context.subject.id, context.sessionId, context.delegationId, Date.now(), fileId);
+  }
+  /** The page sending an upload gave up on it after retrying: it is marked failed, so a reply waiting for it goes ahead and names it. */
+  abandon(chatId: string, fileId: string) {
+    const result = this.store.db.prepare("UPDATE app_file_job SET status='failed',stage='Upload failed',error=?,updatedAt=? WHERE status='uploading' AND completeUpload=0 AND fileId IN (SELECT id FROM app_file WHERE id=? AND chatId=?)")
+      .run("The upload couldn't be finished from the device that was sending it.", Date.now(), fileId, chatId);
+    if (!result.changes) throw new AppError(409, "This upload is no longer active.");
   }
   cancel(context: AccessContext, chatId: string, fileId: string) {
     this.store.fileText(context.subject.id, chatId, fileId);

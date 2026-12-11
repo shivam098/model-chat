@@ -280,6 +280,8 @@ export interface ReplyInput {
   holdActivity?: () => () => void;
   /** Older turns were summarised to fit this request (the note is also saved on the reply). */
   onContext?: (note: string) => void;
+  /** Files the reply goes ahead without (photos that couldn't be looked at), in plain words for the reply's note (Message.filesNote). */
+  onFilesNote?: (note: string) => void;
   assistantMessageId?: string;
   onAttachments?: () => void;
   tools?: Tool[];

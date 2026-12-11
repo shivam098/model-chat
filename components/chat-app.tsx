@@ -31,7 +31,47 @@ function applyTheme(theme: Theme) {
 }
 
 type User = AppUser;
-type Transfer = { id: string; name: string; progress: number; fileId?: string; error?: string; active: boolean };
+/** A file on its way from this page. `sent`: the message it went with (it keeps uploading; that message's reply waits for it). */
+type Transfer = { id: string; name: string; size: number; image: boolean; chatId?: string; progress: number; fileId?: string; error?: string; active: boolean; sent?: string };
+/** Longest a single upload request may take before it's tried again (a stalled connection, or an iPhone that paused the page). */
+const TRANSFER_TIMEOUT_MS = 180_000;
+/** Above this many files, the composer and sent messages show a one-line summary that opens into the full list. */
+const FILE_LIST_COLLAPSE = 10;
+const sleep = (ms: number, signal: AbortSignal) => new Promise<void>((resolve, reject) => {
+  const timer = setTimeout(() => { signal.removeEventListener("abort", abort); resolve(); }, ms);
+  const abort = () => { clearTimeout(timer); reject(signal.reason); };
+  signal.addEventListener("abort", abort, { once: true });
+});
+/** In the background (an iPhone pauses the page) or offline: waits until the page is back and online. Says whether it waited. */
+async function whenReachable(signal: AbortSignal) {
+  const away = () => document.visibilityState === "hidden" || !navigator.onLine;
+  if (!away()) return false;
+  await new Promise<void>((resolve, reject) => {
+    const check = () => { if (!away()) { done(); resolve(); } };
+    const abort = () => { done(); reject(signal.reason); };
+    const done = () => { document.removeEventListener("visibilitychange", check); window.removeEventListener("online", check); signal.removeEventListener("abort", abort); };
+    document.addEventListener("visibilitychange", check); window.addEventListener("online", check); signal.addEventListener("abort", abort, { once: true });
+  });
+  return true;
+}
+/**
+ * One upload request, tried again with backoff (1 s doubling, up to 30 s; 8 retries) when the network, the link or the server had a
+ * passing problem. Time spent in the background or offline doesn't use up a retry: it waits to come back first.
+ */
+async function retrying<T>(request: (signal: AbortSignal) => Promise<T>, signal: AbortSignal, retries = 8): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try { return await request(AbortSignal.any([signal, AbortSignal.timeout(TRANSFER_TIMEOUT_MS)])); }
+    catch (error) {
+      if (signal.aborted) throw error;
+      const passing = error instanceof TypeError || error instanceof SyntaxError || (error instanceof DOMException && error.name === "TimeoutError")
+        || (error instanceof RequestError && (error.status >= 500 || error.status === 429 || error.status === 408));
+      if (!passing) throw error;
+      if (await whenReachable(signal)) { attempt--; continue; }
+      if (attempt >= retries) throw error;
+      await sleep(Math.min(30_000, 1000 * 2 ** attempt), signal);
+    }
+  }
+}
 /** The reply's connection ended before its last event (the reply itself goes on on the host). */
 class Disconnected extends Error { constructor() { super("The connection ended before the reply finished. Your saved chat will show its current state."); } }
 class RequestError extends Error { constructor(message: string, public status: number, public code?: string) { super(message); } }
@@ -167,8 +207,11 @@ export function ChatApp() {
   const [connectionError, setConnectionError] = useState("");
   const [loadingChat, setLoadingChat] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [uploading, setUploading] = useState(false);
   const [transfers, setTransfers] = useState<Transfer[]>([]);
+  // The reply on screen is waiting for its message's files (it can start without them).
+  const [waitingFiles, setWaitingFiles] = useState(false);
+  // Long file lists opened in full: "composer", or a message's id.
+  const [openFileLists, setOpenFileLists] = useState<Set<string>>(new Set());
   const [streamStage, setStreamStage] = useState("Waiting for the model");
   /** Following a reply that is still running on the host (see the live effect), so its stage shows. */
   const [rejoined, setRejoined] = useState(false);
@@ -242,6 +285,12 @@ export function ChatApp() {
   const generation = useRef<AbortController | null>(null);
   const uploadController = useRef<AbortController | null>(null);
   const transferControllers = useRef(new Map<string, AbortController>());
+  // The transfers as they are now (state lags a render), the shared upload slots, and selections still getting their file IDs.
+  const transfersNow = useRef<Transfer[]>([]);
+  const uploadSlots = useRef<{ active: number; waiting: (() => void)[] }>({ active: 0, waiting: [] });
+  const uploadStarts = useRef(new Set<Promise<unknown>>());
+  // Files removed from the message box whose removal the host hasn't confirmed yet: never sent with a message meanwhile.
+  const removedFiles = useRef(new Set<string>());
   const speechEpoch = useRef(0);
   const draftRef = useRef(draft);
   const selection = useRef(0);
@@ -267,14 +316,19 @@ export function ChatApp() {
   busyRef.current = busy;
   const pending = detail?.attachments.filter(f => !f.messageId) || [];
   const readyPending = pending.filter(file => !file.processingStatus || file.processingStatus === "ready");
+  // Files this page is still sending for the next message (ones already sent with a message aren't the composer's).
+  const composerTransfers = transfers.filter(item => !item.sent && (item.chatId ?? "") === (detail?.chat.id ?? ""));
+  const uploading = composerTransfers.some(item => !item.error);
   const processing = detail?.attachments.some(file => ["uploading", "queued", "processing"].includes(file.processingStatus || "")) || false;
   // A deep research run works in the background: it blocks sending in its own chat but never switching chats or accounts.
   const researchActive = Boolean(detail?.messages.some(m => m.research && ACTIVE_RESEARCH.includes(m.research.state)));
   const remoteBusy = Boolean(detail?.messages.some(m => m.status === "streaming" && !m.research));
   const locked = busy || uploading || loadingChat || remoteBusy || demoLoading || switching;
+  // Sending doesn't wait for uploads: the reply waits for them on the host.
+  const sendLocked = busy || loadingChat || remoteBusy || demoLoading || switching;
   // The composer stays usable while a reply streams; only sending (and workspace switches) wait for it.
   const composeLocked = loadingChat || demoLoading || switching;
-  const uploadLocked = uploading || composeLocked;
+  const uploadLocked = composeLocked;
   const replyRunning = busy || remoteBusy || researchActive;
   const acting = Boolean(actor && user && actor.id !== user.id);
   const modelAvailable = models.some(m => m.id === selectedModel);
@@ -282,7 +336,8 @@ export function ChatApp() {
   const voiceBlock = voiceBlocked({ loading: composeLocked, replyRunning, modelsLoading: modelLoading, models: models.length, modelAvailable });
   // Dictate uses this PC's speech engine where it's set up (never while acting as another user); otherwise the browser's service.
   const dictationEngine = voiceInfo?.available && !acting ? "local" : dictationAvailable ? "browser" : null;
-  const newImageCount = readyPending.reduce((count, file) => count + (file.mimeType?.startsWith("image/") ? 1 : file.frameCount || 0), 0);
+  const newImageCount = pending.reduce((count, file) => count + (file.mimeType?.startsWith("image/") || (!file.uploadComplete && isImageFile(file)) ? 1 : file.frameCount || 0), 0)
+    + composerTransfers.filter(item => item.image && !item.error).length;
   const imageLimit = models.find(model => model.id === selectedModel)?.maxImages || 0;
   const extraImageRequests = imageLimit ? Math.ceil(Math.max(0, newImageCount - imageLimit) / imageLimit) : 0;
   const codeChat = detail?.chat.mode === "code";
@@ -315,7 +370,7 @@ export function ChatApp() {
   function applyAccount(account: AccountView, chatId?: string | null) {
     workspaceEpoch.current++;
     selection.current++;
-    generation.current?.abort(); uploadController.current?.abort(); stopDictation(); stopSpeaking();
+    generation.current?.abort(); uploadController.current?.abort(); uploadController.current = null; stopDictation(); stopSpeaking();
     userRef.current = account.user; detailRef.current = null; draftRef.current = ""; modelRef.current = ""; thinkingRef.current = null;
     draftSaved.current = null;
     setUser(account.user); setActor(account.actor); setDetail(null); setChats([]); setDraft(""); setSelectedModel(""); setThinking(null);
@@ -323,7 +378,7 @@ export function ChatApp() {
     setFilePreview(null);
     setCodeStatus(null); setProjectPicker(false); setCodePanel(null); setWebInfo(null); setBrowserInfo(null); setBrowserMode(false); setBrowserPanel(false);
     setVoiceInfo(null); setVoiceAudio(null);
-    setTransfers([]); setStreamStage("Waiting for the model");
+    changeTransfers(() => []); setStreamStage("Waiting for the model"); setWaitingFiles(false);
     if (chatId !== undefined) window.history.replaceState(null, "", chatId ? `?chat=${chatId}` : "/");
   }
 
@@ -441,6 +496,15 @@ export function ChatApp() {
     return () => clearInterval(timer);
   }, [researchActive, busy, detail?.chat.id]);
 
+  // A file this page is still uploading that the chat shows as sent with a message (its start event was missed, or another device sent
+  // it) belongs to that message from now on, not to the next one.
+  useEffect(() => {
+    const bound = new Map((detail?.attachments ?? []).filter(file => file.messageId).map(file => [file.id, file.messageId!]));
+    if (transfersNow.current.some(item => !item.sent && item.fileId && bound.has(item.fileId))) {
+      changeTransfers(previous => previous.map(item => !item.sent && item.fileId && bound.has(item.fileId) ? { ...item, sent: bound.get(item.fileId) } : item));
+    }
+  }, [detail?.attachments]);
+
   // A reply still running on the host (sent before the page went to the background, lost its connection, or from another device):
   // follow it live; when the connection drops again, reload the saved text and follow it again until it ends.
   useEffect(() => {
@@ -470,7 +534,7 @@ export function ChatApp() {
             } finally { reader.releaseLock(); }
           }
         } catch { /* Dropped again: the saved text is reloaded below. */ }
-        finally { setRejoined(false); }
+        finally { setRejoined(false); setWaitingFiles(false); }
         if (!alive) return;
         try { await refreshChat(id); } catch { /* Shown on the next attempt. */ }
         await new Promise(resolve => setTimeout(resolve, 1500));
@@ -543,14 +607,14 @@ export function ChatApp() {
   }
   function clearAccount() {
     generation.current?.abort();
-    uploadController.current?.abort();
+    uploadController.current?.abort(); uploadController.current = null;
     stopDictation();
     stopSpeaking();
     userRef.current = null;
     workspaceEpoch.current++; detailRef.current = null; draftRef.current = ""; draftSaved.current = null;
     selection.current++;
     setUser(null); setChats([]); setDetail(null); setModels([]); setSelectedModel(""); setThinking(null);
-    setDraft(""); setBusy(false); setUploading(false); setTransfers([]); setSettings(false); setSidebar(false);
+    setDraft(""); setBusy(false); changeTransfers(() => []); setWaitingFiles(false); setSettings(false); setSidebar(false);
     setMenu(false); setHow(false); setDemoLoading(false);
     setActor(null); setAdmin(false); setSwitching(false);
     setCodeStatus(null); setProjectPicker(false); setCodePanel(null); setWebInfo(null); setBrowserInfo(null); setBrowserMode(false); setBrowserPanel(false);
@@ -733,7 +797,7 @@ export function ChatApp() {
   function applyLive(item: StreamEvent, chatId: string, ownerId: string, epoch: number) {
     if (userRef.current?.id !== ownerId || workspaceEpoch.current !== epoch) return;
     if (item.type === "resume") {
-      setStreamStage(item.stage);
+      setStreamStage(item.stage); setWaitingFiles(Boolean(item.waiting));
       setDetail(previous => {
         if (!previous || previous.chat.id !== chatId) return previous;
         const has = previous.messages.some(m => m.id === item.assistant.id);
@@ -742,7 +806,9 @@ export function ChatApp() {
         return { ...previous, messages };
       });
     } else if (item.type === "progress") {
-      setStreamStage(item.stage);
+      setStreamStage(item.stage); setWaitingFiles(Boolean(item.waiting));
+    } else if (item.type === "files") {
+      setDetail(previous => previous && previous.chat.id === chatId ? ({ ...previous, messages: previous.messages.map((m, index) => index === previous.messages.length - 1 ? { ...m, filesNote: item.note } : m) }) : previous);
     } else if (item.type === "context") {
       setDetail(previous => previous && previous.chat.id === chatId ? ({ ...previous, messages: previous.messages.map((m, index) => index === previous.messages.length - 1 ? { ...m, contextNote: item.note } : m) }) : previous);
     } else if (item.type === "attachments") {
@@ -762,17 +828,19 @@ export function ChatApp() {
       setDetail(previous => previous && previous.chat.id === chatId ? ({ ...previous, messages: previous.messages.map((m, index) => index === previous.messages.length - 1 ?
         { ...m, sources: item.sources.length ? item.sources : m.sources } : m) }) : previous);
     } else if (item.type === "done") {
+      setWaitingFiles(false);
       setDetail(previous => previous && previous.chat.id === chatId ? ({ ...previous, messages: previous.messages.map(m => m.id === item.message.id ? item.message : m) }) : previous);
     }
   }
   /** Sends the composer's message, or with `edit` a new version of one of your earlier messages. */
   async function send(event?: FormEvent, textOnly = false, edit?: { id: string; content: string; keep: string[]; research: boolean }) {
     event?.preventDefault();
-    if (locked || researchActive || !modelAvailable || !(edit ? edit.content.trim() : draft.trim())) return;
+    if (sendLocked || researchActive || !modelAvailable || !(edit ? edit.content.trim() : draft.trim())) return;
     prewarmed.current = null;
     if (codeBlocked) { setNotice(codeStatus?.reason || "Coding mode isn't available here."); return; }
-    if (!edit && !textOnly && (pending.length !== readyPending.length || transfers.some(transfer => transfer.error))) {
-      setNotice("Some attached files are still processing or could not be uploaded. Nothing was sent. Wait or retry/remove those files, or explicitly choose Send text only.");
+    // Deep research reads its files when its plan is drafted, so they must be in first; an ordinary reply waits for them on the host.
+    if (!edit && !textOnly && researchMode && (pending.length !== readyPending.length || composerTransfers.length)) {
+      setNotice("Deep research needs its files uploaded and processed first. Nothing was sent. Wait for them, or choose Send text only.");
       return;
     }
     if (edit ? edit.research : researchMode) return planResearch(textOnly, edit);
@@ -789,19 +857,38 @@ export function ChatApp() {
     let chatId: string | undefined;
     let accepted = false;
     let done = false;
-    const selectedFiles = edit || textOnly ? [] : pending;
+    let selectedFiles = edit || textOnly ? [] : pending;
+    // Files still on their way from this page go too; the reply waits for them (and for ones still processing) on the host.
+    let inFlight: Transfer[] = [];
     // The messages before this one: if the connection drops before the reply's start arrives, a new message means it was received.
     const known = new Set(detailRef.current?.messages.map(m => m.id) ?? []);
     handoff.current = false;
     let handedOver = false;
     try {
       if (!edit) await flushDraft(true);
+      if (!edit && !textOnly) {
+        // Every attached file gets its place in the chat (one request per selection) before the message refers to it.
+        await Promise.allSettled([...uploadStarts.current]);
+        // Files this page is still uploading may have gone with a message sent from another device: the chat's list says which are free.
+        const open = detailRef.current?.chat.id;
+        if (open && transfersNow.current.some(item => !item.sent && item.fileId && item.chatId === open)) {
+          const latest = await api<{ attachments: Attachment[] }>(`/api/chats/${open}/files`);
+          const refresh = (previous: ChatDetail | null) => previous?.chat.id === open ? { ...previous, attachments: latest.attachments } : previous;
+          detailRef.current = refresh(detailRef.current);
+          setDetail(refresh);
+        }
+        selectedFiles = (detailRef.current?.attachments.filter(f => !f.messageId) ?? selectedFiles).filter(f => !removedFiles.current.has(f.id));
+      }
       const chat = await ensureChat();
       chatId = chat.id;
+      // Not ones another message already took (sent from another device, or a send whose start this page missed).
+      const bound = new Set(detailRef.current?.attachments.filter(file => file.messageId).map(file => file.id));
+      if (!edit && !textOnly) inFlight = transfersNow.current.filter(item => !item.sent && item.fileId && item.chatId === chat.id && !bound.has(item.fileId) && !removedFiles.current.has(item.fileId)
+        && !transferControllers.current.get(item.id)?.signal.aborted && !selectedFiles.some(file => file.id === item.fileId));
       const response = await fetch(`/api/chats/${chat.id}/messages`, {
         method: "POST", signal: controller.signal,
         headers: { "Content-Type": "application/json", "x-model-chat-subject": ownerId! },
-        body: JSON.stringify({ content, model: selectedModel, ...(thinkingLevel ? { thinking: thinkingLevel } : {}), ...(browserOn ? { browser: true } : {}), fileIds: selectedFiles.map(f => f.id), ...(edit ? { editOf: edit.id, keepFileIds: edit.keep } : {}) }),
+        body: JSON.stringify({ content, model: selectedModel, ...(thinkingLevel ? { thinking: thinkingLevel } : {}), ...(browserOn ? { browser: true } : {}), fileIds: [...selectedFiles.map(f => f.id), ...inFlight.map(item => item.fileId!)], ...(edit ? { editOf: edit.id, keepFileIds: edit.keep } : {}) }),
       });
       if (!response.ok) {
         const data = await response.json();
@@ -818,6 +905,8 @@ export function ChatApp() {
         if (item.type === "done") done = true;
         if (item.type === "start") {
           accepted = true;
+          setWaitingFiles(false);
+          if (inFlight.length) changeTransfers(previous => previous.map(transfer => inFlight.some(sent => sent.id === transfer.id) ? { ...transfer, sent: item.user.id } : transfer));
           setDetail(previous => {
             if (!previous || previous.chat.id !== chatId) return previous;
             // An edit replaces the edited message and everything after it on screen; the old branch stays saved.
@@ -826,7 +915,7 @@ export function ChatApp() {
             const versions = edit && cut >= 0 ? [...(previous.messages[cut].siblings ?? [edit.id]), item.user.id] : undefined;
             return { ...previous,
               messages: [...kept, versions ? { ...item.user, siblings: versions } : item.user, item.assistant],
-              attachments: previous.attachments.map(f => selectedFiles.some(p => p.id === f.id) ? { ...f, messageId: item.user.id }
+              attachments: previous.attachments.map(f => selectedFiles.some(p => p.id === f.id) || inFlight.some(p => p.fileId === f.id) ? { ...f, messageId: item.user.id }
                 : edit?.keep.includes(f.id) ? { ...f, linkedMessageIds: [...(f.linkedMessageIds ?? []), item.user.id] } : f),
             };
           });
@@ -866,7 +955,7 @@ export function ChatApp() {
         // Still offline after a handover: the chat keeps trying to follow the reply, so this failure isn't news.
         try { await refreshChat(chatId); } catch (error) { if (!handedOver) report(error); }
       }
-      if (generation.current === controller) { setBusy(false); generation.current = null; }
+      if (generation.current === controller) { setBusy(false); generation.current = null; setWaitingFiles(false); }
       if (!edit) composer.current?.focus();
     }
   }
@@ -874,6 +963,22 @@ export function ChatApp() {
     if (!detail) return;
     try { await api(`/api/chats/${detail.chat.id}/stop`, { method: "POST" }); if (researchActive) await refreshChat(detail.chat.id); }
     catch (error) { report(error); }
+  }
+  /** "Start without them": the waiting reply goes ahead with the files that have arrived; the rest stop uploading and are named. */
+  async function leaveOutWaiting(messageId: string) {
+    if (!detail) return;
+    try {
+      await api(`/api/chats/${detail.chat.id}/messages/${messageId}/leave-out`, { method: "POST" });
+      for (const item of transfersNow.current) if (item.sent === messageId) transferControllers.current.get(item.id)?.abort();
+    } catch (error) { report(error); }
+  }
+  /** Sends a failed or stopped reply's message again (as a new version), with the files that went with it. */
+  function retryReply(reply: Message) {
+    const original = detailRef.current?.messages.find(m => m.id === reply.parentId && m.role === "user");
+    if (!original) return;
+    const keep = new Set(messageFiles(original.id).map(file => file.id));
+    for (const item of transfersNow.current) if (item.sent === original.id && item.fileId) keep.add(item.fileId);
+    void send(undefined, false, { id: original.id, content: original.content, keep: [...keep], research: false });
   }
   // Deep research: the server drafts a plan in the background; the chat's polling shows it, and Start runs the research there.
   async function planResearch(textOnly: boolean, edit?: { id: string; content: string; keep: string[] }) {
@@ -941,6 +1046,9 @@ export function ChatApp() {
     if (!detail) return;
     setEditing({ id: item.id, text: item.content, keep: messageFiles(item.id).map(file => file.id) });
   }
+  function toggleFileList(key: string) {
+    setOpenFileLists(previous => { const next = new Set(previous); if (next.has(key)) next.delete(key); else next.add(key); return next; });
+  }
   function messageFiles(id: string) {
     return (detailRef.current?.attachments || []).filter(file => file.messageId === id || file.linkedMessageIds?.includes(id));
   }
@@ -985,97 +1093,156 @@ export function ChatApp() {
       if (chatId) void refreshChat(chatId).catch(report);
     } finally { setDeciding(previous => { const next = new Set(previous); next.delete(id); return next; }); }
   }
+  /** Updates the transfers now (for code reading them in the same turn) and on screen. */
+  function changeTransfers(change: (previous: Transfer[]) => Transfer[]) {
+    transfersNow.current = change(transfersNow.current);
+    setTransfers(transfersNow.current);
+  }
+  /** Takes a file off the message box at once: its upload stops and the host forgets it now, not when its turn to upload comes. */
+  function removeTransfer(item: Transfer) {
+    transferControllers.current.get(item.id)?.abort();
+    changeTransfers(previous => previous.filter(transfer => transfer.id !== item.id));
+    if (item.fileId && !item.sent && item.chatId) forgetFile(item.chatId, item.fileId);
+  }
+  /** Deletes a removed file's place on the host now; until that's done, no message takes it. */
+  function forgetFile(chatId: string, fileId: string) {
+    removedFiles.current.add(fileId);
+    void api(`/api/chats/${chatId}/files/${fileId}`, { method: "DELETE" })
+      .catch(error => { if (!(error instanceof RequestError && [404, 409].includes(error.status))) report(error); })
+      .finally(() => removedFiles.current.delete(fileId));
+  }
+  /** Uploads share this account's slots across selections and chats; each waits its turn. */
+  async function withUploadSlot<T>(run: () => Promise<T>) {
+    const slots = uploadSlots.current;
+    while (slots.active >= LIMITS.transfersPerUser) await new Promise<void>(resolve => slots.waiting.push(resolve));
+    slots.active++;
+    try { return await run(); }
+    finally { slots.active--; slots.waiting.shift()?.(); }
+  }
+  /**
+   * Uploads a selection. Every file first gets its place in the chat (one request for the whole selection), so the message can be sent
+   * at once; bytes then go a few files at a time. A file sent with a message keeps uploading, and that message's reply waits for it on
+   * the host. Passing problems are retried with backoff (after coming back, on an iPhone that paused the page); a file sent with a
+   * message that still can't be uploaded is marked failed, so its reply goes ahead and names it.
+   */
   async function upload(files: FileList | File[] | null) {
     if (!files?.length) return;
     if (detailRef.current?.chat.mode === "code") { setNotice("Coding chats work on the project folder. Put files in the project instead of attaching them."); return; }
-    if (uploadLocked) { setNotice("Finish the current file transfer before adding another selection of files."); return; }
+    if (uploadLocked) return;
     const selected = Array.from(files).map(file => ({ file, id: crypto.randomUUID() }));
     for (const item of selected) transferControllers.current.set(item.id, new AbortController());
-    setUploading(true); setNotice("");
-    setTransfers(previous => [...previous, ...selected.map(item => ({ id: item.id, name: item.file.name, progress: 0, active: false }))]);
-    const controller = new AbortController();
-    uploadController.current = controller;
+    setNotice("");
+    if (!uploadController.current || uploadController.current.signal.aborted) uploadController.current = new AbortController();
+    const all = uploadController.current;
     const uploadEpoch = workspaceEpoch.current;
     const owner = userRef.current?.id;
-    let chatId: string | undefined;
+    const startChat = detailRef.current?.chat.id;
+    changeTransfers(previous => [...previous, ...selected.map(item => ({ id: item.id, name: item.file.name, size: item.file.size, image: isImageFile({ name: item.file.name, mimeType: item.file.type }), chatId: startChat, progress: 0, active: false }))]);
     const update = (id: string, values: Partial<Transfer>) => {
-      if (workspaceEpoch.current === uploadEpoch) setTransfers(previous => previous.map(item => item.id === id ? { ...item, ...values } : item));
+      if (workspaceEpoch.current === uploadEpoch) changeTransfers(previous => previous.map(item => item.id === id ? { ...item, ...values } : item));
     };
-    try {
+    const drop = (id: string) => { if (workspaceEpoch.current === uploadEpoch) changeTransfers(previous => previous.filter(item => item.id !== id)); };
+    const current = (id: string) => transfersNow.current.find(item => item.id === id);
+    const fileIds = new Map<string, string>();
+    let partBytes = 4 * 1024 * 1024;
+    let chatId: string | undefined;
+    const starting = (async () => {
       await flushDraft(true);
       const chat = await ensureChat();
       chatId = chat.id;
-      let next = 0;
-      const transfer = async ({ file, id }: typeof selected[number]) => {
-        const local = transferControllers.current.get(id)!;
-        const signal = AbortSignal.any([controller.signal, local.signal]);
-        let currentFile: string | undefined;
-        let accepted = false;
-        try {
-          signal.throwIfAborted();
-          update(id, { active: true });
-          const started = await api<{ fileId: string; partBytes: number }>(`/api/chats/${chat.id}/files/start`, {
-            method: "POST", signal, body: JSON.stringify({ name: file.name, size: file.size }), headers: { "x-model-chat-subject": owner! },
-          });
-          currentFile = started.fileId;
-          update(id, { fileId: currentFile });
-          for (let offset = 0, position = 0; offset < file.size; offset += started.partBytes, position++) {
-            for (let attempt = 0; ; attempt++) {
-              try {
-                await api(`/api/chats/${chat.id}/files/${currentFile}/parts/${position}`, {
-                  method: "POST", signal, headers: { "Content-Type": "application/octet-stream", "x-model-chat-subject": owner! },
-                  body: file.slice(offset, offset + started.partBytes),
-                });
-                break;
-              } catch (error) {
-                if (signal.aborted || attempt >= 4 || !(error instanceof TypeError || (error instanceof RequestError && (error.status >= 500 || error.status === 429)))) throw error;
-                await new Promise(resolve => setTimeout(resolve, 500 * (attempt + 1)));
-                signal.throwIfAborted();
-              }
-            }
-            update(id, { progress: Math.min(1, (offset + started.partBytes) / file.size) });
-          }
-          const { attachment } = await api<{ attachment: Attachment }>(`/api/chats/${chat.id}/files/${currentFile}/complete`, {
-            method: "POST", signal, headers: { "x-model-chat-subject": owner! },
-          });
-          accepted = true;
-          if (workspaceEpoch.current !== uploadEpoch) return;
-          setDetail(previous => previous?.chat.id === chat.id ? ({ ...previous, attachments: [...previous.attachments.filter(item => item.id !== attachment.id), attachment] }) : previous);
-          setTransfers(previous => previous.filter(item => item.id !== id));
-        } catch (error) {
-          if (workspaceEpoch.current !== uploadEpoch) return;
-          if (signal.aborted) setTransfers(previous => previous.filter(item => item.id !== id));
-          else { update(id, { active: false, error: message(error) }); report(error); }
-        } finally {
-          if (!accepted && currentFile && workspaceEpoch.current === uploadEpoch) {
-            try {
-              if (local.signal.aborted) {
-                await api(`/api/chats/${chat.id}/files/${currentFile}`, { method: "DELETE", headers: { "x-model-chat-subject": owner! } });
-              } else {
-                const saved = (await api<{ attachments: Attachment[] }>(`/api/chats/${chat.id}/files`)).attachments.find(item => item.id === currentFile);
-                if (saved && !saved.uploadComplete) await api(`/api/chats/${chat.id}/files/${currentFile}/cancel`, { method: "POST", headers: { "x-model-chat-subject": owner! } });
-              }
-              setTransfers(previous => previous.filter(item => item.id !== id));
-            } catch (error) { if (!(error instanceof RequestError && [404, 409].includes(error.status))) report(error); }
-          }
-          transferControllers.current.delete(id);
-        }
-      };
-      await Promise.all(Array.from({ length: Math.min(LIMITS.transfersPerUser, selected.length) }, async () => {
-        while (next < selected.length) { const item = selected[next++]; await transfer(item); }
-      }));
-    } catch (error) {
-      if (workspaceEpoch.current === uploadEpoch) {
-        if (controller.signal.aborted) {
-          setNotice("Upload stopped. Files already queued continue processing in their original chats.");
-          setTransfers(previous => previous.filter(item => !selected.some(file => file.id === item.id)));
-        } else {
-          setTransfers(previous => previous.map(item => selected.some(file => file.id === item.id) ? { ...item, active: false, error: message(error) } : item));
-          report(error);
-        }
+      if (workspaceEpoch.current === uploadEpoch) changeTransfers(previous => previous.map(item => selected.some(file => file.id === item.id) ? { ...item, chatId: chat.id } : item));
+      const refused: string[] = [];
+      for (let offset = 0; offset < selected.length; offset += 200) {
+        const batch = selected.slice(offset, offset + 200);
+        // Tried again after a lost answer, the same batch id gets the same files back rather than a second set.
+        const batchId = crypto.randomUUID();
+        const started = await retrying(signal => api<{ fileIds: (string | null)[]; errors: (string | null)[]; partBytes: number }>(`/api/chats/${chat.id}/files/start`, {
+          method: "POST", signal, headers: { "x-model-chat-subject": owner! },
+          body: JSON.stringify({ batchId, files: batch.map(item => ({ name: item.file.name, size: item.file.size })) }),
+        }), all.signal);
+        partBytes = started.partBytes;
+        batch.forEach((item, index) => {
+          const fileId = started.fileIds[index];
+          // Removed while its place was being made: that place goes at once too.
+          if (fileId && workspaceEpoch.current === uploadEpoch && (transferControllers.current.get(item.id)?.signal.aborted || !current(item.id))) { forgetFile(chat.id, fileId); return; }
+          if (fileId) { fileIds.set(item.id, fileId); update(item.id, { fileId }); return; }
+          // This file can't be uploaded (its type, its name, or it's empty); the rest of the selection goes ahead.
+          const reason = started.errors[index] || "This file can't be uploaded.";
+          refused.push(`${item.file.name}: ${reason}`);
+          update(item.id, { error: reason });
+        });
       }
-    }
-    finally {
+      if (refused.length && workspaceEpoch.current === uploadEpoch) setNotice(refused.length === 1 ? `Not added. ${refused[0]}` : `${refused.length} files not added. ${refused.slice(0, 3).join(" ")}${refused.length > 3 ? " \u2026" : ""}`);
+      return chat;
+    })();
+    uploadStarts.current.add(starting);
+    const transfer = async ({ file, id }: typeof selected[number]) => {
+      const local = transferControllers.current.get(id)!;
+      const signal = AbortSignal.any([all.signal, local.signal]);
+      let accepted = false;
+      const chat = await starting;
+      const fileId = fileIds.get(id);
+      // Refused when it was started: it stays in the list with its reason until removed.
+      if (!fileId) { transferControllers.current.delete(id); return; }
+      try {
+        signal.throwIfAborted();
+        update(id, { active: true });
+        // Parts are the server's size (4 MiB), so a phone photo is usually one request.
+        for (let offset = 0, position = 0; offset < file.size; offset += partBytes, position++) {
+          await retrying(attempt => api(`/api/chats/${chat.id}/files/${fileId}/parts/${position}`, {
+            method: "POST", signal: attempt, headers: { "Content-Type": "application/octet-stream", "x-model-chat-subject": owner! },
+            body: file.slice(offset, offset + partBytes),
+          }), signal);
+          update(id, { progress: Math.min(1, (offset + partBytes) / file.size) });
+        }
+        const { attachment } = await retrying(attempt => api<{ attachment: Attachment }>(`/api/chats/${chat.id}/files/${fileId}/complete`, {
+          method: "POST", signal: attempt, headers: { "x-model-chat-subject": owner! },
+        }), signal);
+        accepted = true;
+        if (workspaceEpoch.current !== uploadEpoch) return;
+        // Into the chat at once (not only on the next render), so a Send in the same moment still takes this file.
+        const arrive = (previous: ChatDetail | null) => previous?.chat.id === chat.id ? ({ ...previous, attachments: [...previous.attachments.filter(item => item.id !== attachment.id), attachment] }) : previous;
+        detailRef.current = arrive(detailRef.current);
+        setDetail(arrive);
+        drop(id);
+      } catch (error) {
+        if (workspaceEpoch.current !== uploadEpoch) return;
+        const sent = current(id)?.sent;
+        if (signal.aborted) drop(id);
+        else if (sent) setNotice(`${file.name} couldn't be uploaded (${message(error)}). The reply goes ahead without it and says so.`);
+        else { update(id, { active: false, error: message(error) }); report(error); }
+      } finally {
+        if (!accepted && workspaceEpoch.current === uploadEpoch) {
+          const sent = current(id)?.sent;
+          try {
+            if (sent) {
+              // Left out from the reply ("Start without them") is already settled on the host; a file that failed is marked so.
+              if (!signal.aborted) await api(`/api/chats/${chat.id}/files/${fileId}/abandon`, { method: "POST", headers: { "x-model-chat-subject": owner! } });
+            } else if (local.signal.aborted) {
+              await api(`/api/chats/${chat.id}/files/${fileId}`, { method: "DELETE", headers: { "x-model-chat-subject": owner! } });
+            } else {
+              const saved = (await api<{ attachments: Attachment[] }>(`/api/chats/${chat.id}/files`)).attachments.find(item => item.id === fileId);
+              if (saved && !saved.uploadComplete) await api(`/api/chats/${chat.id}/files/${fileId}/cancel`, { method: "POST", headers: { "x-model-chat-subject": owner! } });
+            }
+            drop(id);
+          } catch (error) { if (!(error instanceof RequestError && [404, 409].includes(error.status))) report(error); else drop(id); }
+        }
+        transferControllers.current.delete(id);
+      }
+    };
+    try {
+      await starting;
+      await Promise.all(selected.map(item => withUploadSlot(() => transfer(item))));
+    } catch (error) {
+      // The selection couldn't get its places in the chat: nothing was uploaded.
+      if (workspaceEpoch.current === uploadEpoch) {
+        changeTransfers(previous => previous.filter(item => !selected.some(file => file.id === item.id)));
+        if (!all.signal.aborted) report(error);
+        // Places already made for part of a large selection are removed again.
+        if (chatId) for (const fileId of fileIds.values()) void api(`/api/chats/${chatId}/files/${fileId}`, { method: "DELETE", headers: { "x-model-chat-subject": owner! } }).catch(() => undefined);
+      }
+    } finally {
+      uploadStarts.current.delete(starting);
       for (const item of selected) transferControllers.current.delete(item.id);
       if (chatId && workspaceEpoch.current === uploadEpoch && detailRef.current?.chat.id === chatId && userRef.current) {
         // Refresh attachments only, so a streaming reply in this chat is never overwritten by a server snapshot.
@@ -1084,10 +1251,7 @@ export function ChatApp() {
           if (workspaceEpoch.current === uploadEpoch) setDetail(previous => previous && previous.chat.id === chatId ? { ...previous, attachments: latest.attachments } : previous);
         } catch (error) { report(error); }
       }
-      if (uploadController.current === controller) {
-        setUploading(false); uploadController.current = null;
-        if (fileInput.current) fileInput.current.value = "";
-      }
+      if (fileInput.current && !transfersNow.current.some(item => !item.sent && !item.error)) fileInput.current.value = "";
     }
   }
   async function previewFile(file: Attachment, cursor = 0) {
@@ -1532,11 +1696,41 @@ export function ChatApp() {
   });
   const rescanButton = (file: Attachment) => <button type="button" className="text-button rescan-button" disabled={rescanning} onClick={() => void rescanMedia(file.chatId)}>
     {rescanning ? <LoaderCircle className="spin" size={14} aria-hidden="true" /> : <RefreshCw size={14} aria-hidden="true" />}<span>Rescan media folder</span></button>;
-  const sentFile = (file: Attachment) => file.missing
+  const sentFile = (file: Attachment) => file.uploadComplete === 0
+    // Sent while still uploading: on its way (from this or another page), or it never arrived (failed or left out).
+    ? <span key={file.id} className="sent-file"><span className={`file-chip sent arriving ${file.processingStatus || ""}`} title={file.processingError || undefined}>
+      {file.processingStatus === "uploading" ? <LoaderCircle className="spin" size={16} /> : <FileX size={16} />}
+      <span>{file.name}<small>{file.processingStatus === "uploading" ? "Still uploading" : file.processingStatus === "failed" ? "Didn't upload" : "Left out"}</small></span></span></span>
+    : file.missing
     ? <span key={file.id} className="sent-file missing"><span className="file-chip sent missing" title="This file is missing from the media folder. Put it back where it was, or rescan if you moved it."><FileX size={16} /><span>{file.name}<small>Missing from the media folder</small></span></span>{rescanButton(file)}</span>
     : <span key={file.id} className="sent-file"><a className="file-chip sent" title={file.notes} href={`/api/chats/${file.chatId}/files/${file.id}`}><FileText size={16} /><span>{file.name}</span><ArrowDown size={16} /></a>
     {file.preview === "pdf" ? <a className="icon-button" aria-label={`Open PDF preview of ${file.name}`} title="Open PDF preview" href={`/api/chats/${file.chatId}/files/${file.id}/preview`} target="_blank" rel="noopener noreferrer"><Eye size={16} /></a>
       : <IconButton label={`Preview extracted text for ${file.name}`} onClick={() => void previewFile(file)}><Eye size={16} /></IconButton>}</span>;
+  const arrivingFile = (item: Transfer) => <span key={item.id} className="sent-file"><span className={`file-chip sent arriving ${item.error ? "failed" : "uploading"}`}>
+    {item.error ? <FileX size={16} /> : <LoaderCircle className="spin" size={16} />}
+    <span>{item.name}<small>{item.error ? "Couldn't upload" : item.active ? `${Math.round(item.progress * 100)}% uploaded` : "Waiting to upload"}</small></span></span></span>;
+  /** How a set of files reads in one line, for example "97 photos · 63 uploaded". */
+  const filesSummary = (total: number, arrived: number, photos: boolean, failed = 0) =>
+    `${total} ${photos ? total === 1 ? "photo" : "photos" : total === 1 ? "file" : "files"}${arrived < total ? ` · ${arrived} uploaded` : ""}${failed ? ` · ${failed} failed` : ""}`;
+  /** A message's files: in full, or (past FILE_LIST_COLLAPSE) one line that opens into the list. Files still on their way show too. */
+  const fileList = (key: string, files: Attachment[], arriving: Transfer[] = []) => {
+    // A file this page is still sending may already be listed by the server (as not yet arrived): it counts once, with its progress.
+    const live = new Map(arriving.filter(item => item.fileId).map(item => [item.fileId!, item]));
+    const extra = arriving.filter(item => !item.fileId || !files.some(file => file.id === item.fileId));
+    const total = files.length + extra.length;
+    if (!total) return null;
+    const open = total <= FILE_LIST_COLLAPSE || openFileLists.has(key);
+    const photos = files.every(file => isImageFile(file)) && extra.every(item => item.image);
+    const arrived = files.filter(file => file.uploadComplete !== 0).length;
+    return <div className="sent-files">
+      {total > FILE_LIST_COLLAPSE && <button type="button" className="file-summary" aria-expanded={open} onClick={() => toggleFileList(key)}>
+        {photos ? <ImageIcon size={16} aria-hidden="true" /> : <FileText size={16} aria-hidden="true" />}<span>{filesSummary(total, arrived, photos)}</span><small>{open ? "Hide" : "Show all"}</small></button>}
+      {open && <>{files.map(file => file.uploadComplete === 0 && live.has(file.id) ? arrivingFile(live.get(file.id)!) : sentFile(file))}{extra.map(arrivingFile)}</>}
+    </div>;
+  };
+  const composerPending = pending.filter(file => !composerTransfers.some(transfer => transfer.fileId === file.id && !transfer.error));
+  const composerFileCount = composerTransfers.length + composerPending.length;
+  const composerFilesOpen = composerFileCount <= FILE_LIST_COLLAPSE || openFileLists.has("composer");
   const suggest = (text: string) => { setDraft(text); draftRef.current = text; setDraftState("saving"); composer.current?.focus(); };
 
   return <div className={`app-shell ${rail ? "rail" : ""}`}>
@@ -1607,7 +1801,7 @@ export function ChatApp() {
                     onSend={() => void send(undefined, false, { id: item.id, content: editing.text, keep: editing.keep, research: Boolean(reply?.research) && researchAvailable })} />
                 </article>;
                 return <article key={item.id} data-message-id={item.id} className={`message user ${flashId === item.id ? "flash" : ""}`} aria-label="Your message">
-                  {files.length > 0 && <div className="sent-files">{files.map(sentFile)}</div>}
+                  {fileList(item.id, files, transfers.filter(transfer => transfer.sent === item.id))}
                   <div className={`bubble ${long && !open ? "clamped" : ""}`}>{item.content}</div>
                   {long && <button type="button" className="text-button bubble-more" aria-expanded={open} onClick={() => setExpanded(previous => { const next = new Set(previous); if (next.has(item.id)) next.delete(item.id); else next.add(item.id); return next; })}>{open ? "Show less" : "Show all"}</button>}
                   <div className="user-actions">
@@ -1654,7 +1848,16 @@ export function ChatApp() {
                     return <ImagePlaceholder key={`preview-${file.id}`} name={file.name} download={download} meta={meta} />;
                   })}
                   {files.some(f => f.preview !== "image" && !isImageFile(f)) && <div className="sent-files">{files.filter(f => f.preview !== "image" && !isImageFile(f)).map(sentFile)}</div>}
+                  {item.filesNote && <div className="message-status files-note" role="status"><FileX size={14} aria-hidden="true" />{item.filesNote}</div>}
+                  {streaming && waitingFiles && (busy || rejoined) && index === detail!.messages.length - 1 && item.parentId && <div className="waiting-files" role="group" aria-label="Waiting for files">
+                    <span>The reply starts by itself once they've arrived. Stop cancels it; the files stay with your message.</span>
+                    <button type="button" className="text-button" onClick={() => void leaveOutWaiting(item.parentId!)}>Start without them</button>
+                  </div>}
                   {item.error && <div className={`message-status ${item.status}`} role="status">{item.error}</div>}
+                  {!streaming && (item.status === "error" || item.status === "cancelled") && !item.research && index === detail!.messages.length - 1 && item.parentId && <div className="reply-actions">
+                    <button type="button" className="text-button retry-reply" disabled={sendLocked || researchActive || branching || !modelAvailable || codeBlocked}
+                      title="Send your message again as a new version, with its files; photos already looked at aren't analysed again" onClick={() => retryReply(item)}><RefreshCw size={14} aria-hidden="true" />Retry</button>
+                  </div>}
                   {item.content && !streaming && <div className="reply-actions">
                     <IconButton label={speaking === item.id ? "Stop reading" : "Read aloud"} disabled={!speechAvailable && !voiceInfo?.available} aria-pressed={speaking === item.id} onClick={() => readAloud(item.id, item.content)}><Volume2 size={16} /></IconButton>
                   </div>}
@@ -1673,16 +1876,18 @@ export function ChatApp() {
         <form className={`composer ${listening ? "listening" : ""}`} onSubmit={send}
           onDragOver={event => { if (event.dataTransfer.types.includes("Files")) event.preventDefault(); }}
           onDrop={event => { if (event.dataTransfer.files.length) { event.preventDefault(); void upload(event.dataTransfer.files); } }}>
-          {transfers.length > 0 && <div className="pending-files" aria-label="File transfers">{transfers.map(transfer => <div className="file-chip transfer" key={transfer.id} data-active={transfer.active}>
+          {composerFileCount > FILE_LIST_COLLAPSE && <div className="pending-files"><button type="button" className="file-summary" aria-expanded={composerFilesOpen} onClick={() => toggleFileList("composer")}>
+            {uploading ? <LoaderCircle className="spin" size={16} aria-hidden="true" /> : <ImageIcon size={16} aria-hidden="true" />}
+            <span>{filesSummary(composerFileCount, composerPending.filter(file => file.uploadComplete !== 0).length, composerPending.every(file => isImageFile(file)) && composerTransfers.every(item => item.image),
+              composerTransfers.filter(item => item.error).length + composerPending.filter(file => file.processingStatus === "failed").length)}</span>
+            <small>{composerFilesOpen ? "Hide" : "Show all"}</small></button></div>}
+          {composerFilesOpen && composerTransfers.length > 0 && <div className="pending-files" aria-label="File transfers">{composerTransfers.map(transfer => <div className="file-chip transfer" key={transfer.id} data-active={transfer.active}>
             {transfer.active ? <LoaderCircle className="spin" size={16} /> : <FileText size={16} />}
             <span>{transfer.name}<small>{transfer.error || (transfer.active ? `${Math.round(transfer.progress * 100)}% uploaded` : "Waiting to upload")}</small>
               <progress aria-label={`Upload progress for ${transfer.name}`} max={1} value={transfer.progress} /></span>
-            <IconButton label={`Remove transfer ${transfer.name}`} onClick={() => {
-              transferControllers.current.get(transfer.id)?.abort();
-              setTransfers(previous => previous.filter(item => item.id !== transfer.id));
-            }}><X size={16} /></IconButton>
+            <IconButton label={`Remove transfer ${transfer.name}`} onClick={() => removeTransfer(transfer)}><X size={16} /></IconButton>
           </div>)}</div>}
-          {pending.length > 0 && <div className="pending-files">{pending.filter(file => !transfers.some(transfer => transfer.fileId === file.id && !transfer.error)).map(file => {
+          {composerFilesOpen && composerPending.length > 0 && <div className="pending-files">{composerPending.map(file => {
             const status = file.processingStatus || "ready";
             const running = ["queued", "processing"].includes(status);
             return <div className={`file-chip file-job ${status}`} title={`${file.notes} ${file.characters.toLocaleString()} characters.`} key={file.id}>
@@ -1696,7 +1901,9 @@ export function ChatApp() {
               <IconButton label={`Remove ${file.name}`} disabled={switching || demoLoading} onClick={() => void removeFile(file)}><X size={16} /></IconButton>
             </div>;
           })}</div>}
-          {pending.some(file => file.processingStatus && file.processingStatus !== "ready") && <p className="file-guidance">Send will include every attached file once ready. Wait or retry/remove unfinished files, or choose Send text only to leave them for later.</p>}
+          {(uploading || pending.some(file => file.processingStatus && file.processingStatus !== "ready")) && <p className="file-guidance">{researchMode
+            ? "Deep research needs its files in first: wait for them, or choose Send text only to leave them for later."
+            : "You can send now: the reply waits for files still uploading or processing and starts by itself once they're in (keep this page open while they upload). Send text only leaves them for later."}</p>}
           {extraImageRequests > 0 && <p className="file-guidance" role="status">These images/frames need up to {extraImageRequests} additional Copilot {extraImageRequests === 1 ? "request" : "requests"} with this model, using extra quota. Each is analyzed separately at its supplied detail; one reply combines the results. Analyses are saved for later turns.</p>}
           <label className="sr-only" htmlFor="message">Message</label>
           <textarea id="message" ref={composer} rows={1} placeholder={listening ? "Listening" : codeChat ? "Describe a change, a fix or an app to build" : researchMode ? "What should I research?" : "Ask Model Chat"} value={draft}
@@ -1740,9 +1947,12 @@ export function ChatApp() {
                 <button type="button" aria-pressed={!codeChat} disabled={composeLocked} title="Ordinary chat: no access to this computer" onClick={() => { if (codeChat) void newChat(); }}>Chat</button>
                 <button type="button" aria-pressed={codeChat} disabled={composeLocked} title="Work on a project folder on this computer, with your approval for each command and change" onClick={() => { if (!codeChat) void chooseCode(); }}>Code</button>
               </div>}
-              {(uploading || pending.length > readyPending.length) && <span className="upload-status">{uploading ? `${transfers.filter(item => item.active).length} uploading` : `${readyPending.length} of ${pending.length} ready`}</span>}
-              {uploading && <button type="button" className="text-button" onClick={() => uploadController.current?.abort()}>Cancel upload</button>}
-              {(pending.length > readyPending.length || transfers.some(transfer => transfer.error)) && <button type="button" className="text-button" disabled={!draft.trim() || locked || !modelAvailable} onClick={() => void send(undefined, true)}>Send text only</button>}
+              {(uploading || pending.length > readyPending.length) && <span className="upload-status">{uploading ? `${composerTransfers.filter(item => item.active).length} uploading` : `${readyPending.length} of ${pending.length} ready`}</span>}
+              {uploading && <button type="button" className="text-button" onClick={() => {
+                for (const item of composerTransfers) removeTransfer(item);
+                setNotice("Upload stopped. Files that had already arrived stay attached.");
+              }}>Cancel upload</button>}
+              {(pending.length > readyPending.length || composerTransfers.length > 0) && <button type="button" className="text-button" disabled={!draft.trim() || sendLocked || !modelAvailable} onClick={() => void send(undefined, true)}>Send text only</button>}
             </div>
             <div className="send-group">{draft.length > LIMITS.inputCharacters * 0.9 && <small>{draft.length.toLocaleString()}/{LIMITS.inputCharacters.toLocaleString()}</small>}
               <ModelPicker models={models} value={selectedModel} thinking={thinking} loading={modelLoading} disabled={composeLocked || modelLoading || !models.length}
@@ -1750,7 +1960,7 @@ export function ChatApp() {
               {voiceAvailable && <button type="button" className="voice-button" aria-label="Voice chat" aria-disabled={voiceBlock ? true : undefined} onClick={openVoice}
                 title={voiceBlock?.text ?? "Voice chat: talk with the model and hear its answers"}><AudioLines size={18} /></button>}
               {busy || remoteBusy || researchActive ? <button type="button" className="send-button stop" aria-label={researchActive ? "Stop research" : "Stop reply"} title={researchActive ? "Stop the research run. Pages read so far stay in its details." : "Stop the reply; partial text is kept. You can keep writing meanwhile."} onClick={() => void stop()}><Square size={14} fill="currentColor" /></button> :
-                <button type="submit" className="send-button" aria-label={researchMode ? "Plan research" : "Send message"} title={researchMode ? "Draft a research plan (Enter). You review it before research starts." : "Send (Enter). Shift + Enter adds a new line."} disabled={!draft.trim() || locked || !modelAvailable || codeBlocked}><ArrowUp size={18} /></button>}
+                <button type="submit" className="send-button" aria-label={researchMode ? "Plan research" : "Send message"} title={researchMode ? "Draft a research plan (Enter). You review it before research starts." : "Send (Enter). Shift + Enter adds a new line."} disabled={!draft.trim() || sendLocked || !modelAvailable || codeBlocked}><ArrowUp size={18} /></button>}
             </div>
           </div>
         </form>

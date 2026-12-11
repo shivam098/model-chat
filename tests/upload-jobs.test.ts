@@ -492,3 +492,18 @@ test("the startup sweep removes processing folders no running process owns, and 
     assert.equal(existsSync(working), false);
   } finally { alive.kill(); await rm(root, { recursive: true, force: true }); }
 });
+
+test("a selection started again with the same batch id finds its files, however late, and only in the workspace that started them", () => {
+  const { db, store, access, uploads, own, chat } = fixture();
+  try {
+    const batch = "9b0d6c1e-6f3a-4a52-9d0c-6c3a52c1f001";
+    const first = uploads.create(own, chat.id, "IMG_0001.jpg", "jpg", 10, { id: batch, index: 0 });
+    const third = uploads.create(own, chat.id, "IMG_0003.jpg", "jpg", 10, { id: batch, index: 2 });
+    uploads.create(own, chat.id, "other.jpg", "jpg", 10);
+    assert.deepEqual([...uploads.batchFiles(own, chat.id, batch)].sort(), [[0, first], [2, third]]);
+    assert.equal(uploads.batchFiles(own, store.createChat("alice").id, batch).size, 0, "Another chat");
+    assert.equal(uploads.batchFiles(access.resolve("bob", "bob-session"), chat.id, batch).size, 0, "Another account");
+    store.deleteFile("alice", chat.id, first);
+    assert.deepEqual([...uploads.batchFiles(own, chat.id, batch)], [[2, third]], "A removed file isn't handed back");
+  } finally { db.close(); }
+});

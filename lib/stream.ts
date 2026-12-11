@@ -1,10 +1,21 @@
 import type { Store } from "./store";
 import { AppError } from "./errors";
 import { copilotError, type ReplyRunner } from "./copilot";
-import { LIMITS, type StreamEvent, type MessageStatus, type NativeImage, type WebSource } from "./contracts";
+import { LIMITS, type StreamEvent, type Message, type MessageStatus, type NativeImage, type WebSource } from "./contracts";
 import { finalizeSources } from "./web-search";
 import { REPLY_SILENCE_MS, silenceMinutes, silenceWatchdog } from "./reply-watchdog";
 import { WAITING_STAGE, reserveMemory, waitForMemory, type MemoryProbe } from "./capacity";
+import { leftOutNote, waitForFiles, type LeftOut } from "./file-wait";
+
+/**
+ * A message sent while some of its files are still uploading or processing: the reply waits for them on the host (a reload, another
+ * device or the page going away doesn't matter), then `build` works out its request from the files that arrived.
+ */
+export interface FileWait {
+  fileIds: string[];
+  build(turn: { user: Message; assistant: Message }, ready: string[], left: LeftOut[]): { prompt: string } | Promise<{ prompt: string }>;
+  idleMs?: number; pollMs?: number;
+}
 
 /** Someone following a reply: the request that started it, or a page that came back to it (see followReply). */
 interface Listener { send(event: StreamEvent): void; close(): void }
@@ -43,14 +54,14 @@ export function stopSessionReplies(sessionId: string) {
  * only when it finishes, fails, falls silent (the watchdog), loses access, or is stopped: Stop in the chat, sign-out, or `stopSignal`
  * (voice mode's interruption). A page that comes back follows it again with followReply.
  */
-export function createChatStream(store: Store, userId: string, chatId: string, content: string, model: string, fileIds: string[], prompt: string, runner: ReplyRunner, stopSignal: AbortSignal | undefined, security?: StreamSecurity, images?: NativeImage[], options: { silenceMs?: number; thinking?: string | null; edit?: { editOf: string; keepFileIds?: string[] }; memory?: MemoryProbe; voice?: boolean } = {}) {
+export function createChatStream(store: Store, userId: string, chatId: string, content: string, model: string, fileIds: string[], prompt: string, runner: ReplyRunner, stopSignal: AbortSignal | undefined, security?: StreamSecurity, images?: NativeImage[], options: { silenceMs?: number; thinking?: string | null; edit?: { editOf: string; keepFileIds?: string[] }; memory?: MemoryProbe; voice?: boolean; waitFor?: FileWait } = {}) {
   const silenceMs = options.silenceMs ?? REPLY_SILENCE_MS;
   // Any number of chats can generate at once; each chat runs one reply at a time (the composer keeps the next message as a draft).
   if (active.has(chatId)) throw new AppError(409, "A reply is already running in this chat.");
   const controller = new AbortController();
   const turn = store.db.transaction(() => {
     security?.check();
-    const turn = store.beginTurn(userId, chatId, content, model, fileIds, options.thinking, options.edit, options.voice);
+    const turn = store.beginTurn(userId, chatId, content, model, fileIds, options.thinking, options.edit, options.voice, Boolean(options.waitFor));
     security?.accepted(turn.user.id, turn.assistant.id);
     return turn;
   })();
@@ -59,12 +70,15 @@ export function createChatStream(store: Store, userId: string, chatId: string, c
   let reasoning = "";
   let found: WebSource[] = [];
   let contextNote: string | undefined;
-  let stage = "Generating reply";
+  let filesNote: string | undefined;
+  let stage = options.waitFor ? "Waiting for the attached files" : "Generating reply";
+  // While it waits for its files the reply can start without the rest (POST .../messages/:id/leave-out); pages show that choice.
+  let waiting = Boolean(options.waitFor);
   const sources = () => found.length ? finalizeSources(found, text) : undefined;
   const job: ActiveReply = {
     userId, actorId: security?.actorId ?? userId, sessionId: security?.sessionId, controller, listeners,
-    snapshot: () => ({ type: "resume", user: turn.user, stage,
-      assistant: { ...turn.assistant, content: text, reasoning, ...(sources() ? { sources: sources() } : {}), ...(contextNote ? { contextNote } : {}) } }),
+    snapshot: () => ({ type: "resume", user: turn.user, stage, ...(waiting ? { waiting } : {}),
+      assistant: { ...turn.assistant, content: text, reasoning, ...(sources() ? { sources: sources() } : {}), ...(contextNote ? { contextNote } : {}), ...(filesNote ? { filesNote } : {}) } }),
   };
   active.set(chatId, job);
   const stop = () => controller.abort();
@@ -120,10 +134,34 @@ export function createChatStream(store: Store, userId: string, chatId: string, c
     // No fixed deadline: only a request the runtime has gone completely silent on is ended. Heartbeats below don't count.
     const watchdog = silenceWatchdog(silenceMs, () => controller.abort(new Error("silent")));
     // Keeps the browser, the local server's socket timeout and the Cloudflare link alive however long the reply runs.
-    const heartbeat = setInterval(() => { if (checkAccess()) send({ type: "progress", stage }); }, 15_000);
+    const heartbeat = setInterval(() => { if (checkAccess()) send({ type: "progress", stage, ...(waiting ? { waiting } : {}) }); }, 15_000);
     const authorizationTimer = security ? setInterval(checkAccess, 500) : undefined;
     let releaseMemory: (() => void) | undefined;
+    let stoppedWaiting = false;
     try {
+      if (options.waitFor) {
+        const { fileIds, build, idleMs, pollMs } = options.waitFor;
+        const resume = watchdog.hold();
+        try {
+          const arrived = await waitForFiles(fileIds, () => store.fileStates(chatId, fileIds), {
+            signal: controller.signal, idleMs, pollMs,
+            onStage: value => { if (value === stage) return; stage = value; if (checkAccess()) send({ type: "progress", stage, waiting: true }); },
+          });
+          waiting = false;
+          if (arrived.left.length) {
+            filesNote = leftOutNote(arrived.left, fileIds.length);
+            store.setFilesNote(userId, chatId, turn.assistant.id, filesNote);
+            if (checkAccess()) send({ type: "files", note: filesNote });
+          }
+          stage = "Preparing attachments"; if (checkAccess()) send({ type: "progress", stage });
+          prompt = (await build(turn, arrived.ready, arrived.left)).prompt;
+          stage = "Generating reply"; if (checkAccess()) send({ type: "progress", stage });
+        } catch (cause) {
+          stoppedWaiting = waiting;
+          throw cause;
+        } finally { waiting = false; resume(); }
+        controller.signal.throwIfAborted();
+      }
       // Only when this computer is genuinely short of memory does a reply wait to start; Stop works while it waits.
       releaseMemory = reserveMemory(options.memory) ?? undefined;
       if (!releaseMemory) {
@@ -145,6 +183,12 @@ export function createChatStream(store: Store, userId: string, chatId: string, c
         },
         onActivity: watchdog.touch, holdActivity: watchdog.hold, onProgress: value => { stage = value; if (checkAccess()) send({ type: "progress", stage }); },
         onContext: note => { contextNote = note; if (checkAccess()) send({ type: "context", note }); },
+        onFilesNote: note => {
+          if (controller.signal.aborted || !checkAccess()) return;
+          filesNote = filesNote ? `${filesNote} ${note}` : note;
+          store.setFilesNote(userId, chatId, turn.assistant.id, filesNote);
+          send({ type: "files", note: filesNote });
+        },
         onDelta: value => accept(value, false), onReplace: value => accept(value, true), onReasoning: acceptReasoning });
       if (controller.signal.aborted) throw new DOMException("Reply cancelled", "AbortError");
       if (!text.trim() && !attached) throw new AppError(503, "Copilot returned no text. The request was saved, but no answer was generated.");
@@ -154,6 +198,7 @@ export function createChatStream(store: Store, userId: string, chatId: string, c
         status = "error";
         error = `The model stopped responding: nothing arrived for ${silenceMinutes(silenceMs)}, so the reply was ended. ${text.trim() ? "The partial text above is saved." : "No text had arrived yet."}`;
       }
+      else if (controller.signal.aborted && stoppedWaiting) error = "Stopped while waiting for the attached files. They stay with your message, and Retry starts the reply again.";
       else if (controller.signal.aborted) error = "Reply stopped. Any partial text is saved.";
       else error = copilotError(cause).message;
     } finally {

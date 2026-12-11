@@ -35,7 +35,8 @@ test("multiple mixed attachments transfer concurrently, survive reload, remove c
       ...["txt", "md", "csv", "json"].map(extension => ({ name: `mixed.${extension}`, mimeType: "text/plain", buffer: Buffer.from('{"value":42}') })),
       { name: "remove-before-upload.txt", mimeType: "text/plain", buffer: Buffer.from("Do not retain me.") },
     ]);
-    await expect(page.locator('.transfer[data-active="true"]')).toHaveCount(3);
+    // Six at a time per account (LIMITS.transfersPerUser).
+    await expect(page.locator('.transfer[data-active="true"]')).toHaveCount(6);
     await expect(page.getByRole("progressbar")).toHaveCount(7);
     await page.getByRole("button", { name: "Remove transfer remove-before-upload.txt", exact: true }).click();
     holding = false; release();
@@ -86,12 +87,14 @@ test("multiple mixed attachments transfer concurrently, survive reload, remove c
     expect(new Set(submissions[0].fileIds)).toEqual(new Set(files.map((file: { id: string }) => file.id)));
     await page.locator('input[type="file"]').setInputFiles({ name: "failed.txt", mimeType: "text/plain", buffer: Buffer.from([0, 1, 2]) });
     await expect(page.locator(".file-job").filter({ hasText: "failed.txt" })).toContainText("binary");
+    // A file that failed no longer holds the message back: it goes with it, and the reply names it as not included.
+    const failed = (await (await page.request.get(`/api/chats/${chatId}/files`)).json()).attachments.find((file: { name: string }) => file.name === "failed.txt");
     await page.getByRole("button", { name: "Send message", exact: true }).click();
-    await expect(page.locator(".notice")).toContainText("Nothing was sent");
-    expect(submissions).toHaveLength(1);
-    await page.getByRole("button", { name: "Send text only", exact: true }).click();
     await expect.poll(() => submissions.length).toBe(2);
-    expect(submissions[1].fileIds).toEqual([]);
+    expect(new Set(submissions[1].fileIds)).toEqual(new Set([...files.map((file: { id: string }) => file.id), failed.id]));
+    await page.getByRole("button", { name: "Send text only", exact: true }).click();
+    await expect.poll(() => submissions.length).toBe(3);
+    expect(submissions[2].fileIds).toEqual([]);
     await page.getByRole("button", { name: "Remove failed.txt", exact: true }).click();
     await page.setViewportSize({ width: 390, height: 844 });
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);

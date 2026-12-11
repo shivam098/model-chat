@@ -7,7 +7,7 @@ import path from "node:path";
 import type { ModelInfo } from "@github/copilot-sdk";
 import { Store } from "../lib/store";
 import { AccessService } from "../lib/access";
-import { prepareImageTurn } from "../lib/image-turn";
+import { prepareImageTurn, type TurnOptions } from "../lib/image-turn";
 import { createChatStream } from "../lib/stream";
 import { estimateTokens, modelPromptLimit, promptTokenBudget } from "../lib/context";
 import type { ReplyRunner } from "../lib/copilot";
@@ -29,12 +29,27 @@ async function image(store: Store, chatId: string, name: string, color: string) 
   const bytes = await sharp({ create: { width: 32, height: 32, channels: 3, background: color } }).png().toBuffer();
   return { file: store.addFile("alice", chatId, name, bytes, "[Image]", "", "image/png"), bytes };
 }
-async function send(store: Store, chatId: string, files: string[], runner: ReplyRunner, selected = model, content = "Compare every file and image.") {
-  const prepared = prepareImageTurn(store, "alice", chatId, content, files, selected, runner);
-  const response = createChatStream(store, "alice", chatId, content, selected.id, files, prepared.prompt, prepared.runner, new AbortController().signal);
+/** Photos a.png, b.png… made one after another, so the chat keeps them in that order. */
+async function photoSet(store: Store, chatId: string, count: number) {
+  const made: Awaited<ReturnType<typeof image>>[] = [];
+  for (const color of ["red", "blue", "green", "yellow", "purple", "orange", "pink"].slice(0, count)) made.push(await image(store, chatId, `${String.fromCharCode(97 + made.length)}.png`, color));
+  return made;
+}
+async function send(store: Store, chatId: string, files: string[], runner: ReplyRunner, selected = model, content = "Compare every file and image.", options: TurnOptions = {}, audit?: (imageId: string, outcome: string, reason: string) => void) {
+  const prepared = prepareImageTurn(store, "alice", chatId, content, files, selected, runner, audit, undefined, options);
+  const edit = options.editOf ? { edit: { editOf: options.editOf, keepFileIds: options.keepFileIds } } : {};
+  const response = createChatStream(store, "alice", chatId, content, selected.id, files, prepared.prompt, prepared.runner, new AbortController().signal, undefined, undefined, edit);
   const events = (await response.text()).trim().split("\n").map(line => JSON.parse(line));
   return { prepared, events, last: store.messages("alice", chatId).at(-1)! };
 }
+const withLimit = (images: number): ModelInfo => ({ ...model, capabilities: { ...model.capabilities, limits: { ...model.capabilities.limits, vision: { ...model.capabilities.limits.vision!, max_prompt_images: images } } } });
+const isAnalysis = (body: { conversation: { content: string }[] }) => body.conversation.at(-1)!.content.startsWith("Inspect EACH");
+const analyses = (body: { files: { id: string }[] }) => JSON.stringify({ images: body.files.map(file => ({ id: file.id, analysis: "Saved analysis." })) });
+const names = (body: { files: { name: string }[] }) => body.files.map(file => file.name);
+/** The image-analysis progress shown during a reply, in order. */
+const stages = (events: { type: string; stage?: string }[]) => events.filter(event => event.type === "progress" && /^(Looking|Couldn't|Combining)/.test(event.stage!)).map(event => event.stage);
+const savedCount = (db: Database.Database) => (db.prepare("SELECT count(*) n FROM app_image_analysis").get() as { n: number }).n;
+type FinalBody = { unavailableFiles: { name: string; status: string }[]; imageContext: { name: string; evidence: string; current: boolean }[] };
 test("one mixed-file turn includes all six files; overflow adds exactly one detailed request and persists by image", async () => {
   const directory = await mkdtemp(path.resolve(".local", "image-turn-test-"));
   let db: Database.Database | undefined;
@@ -119,19 +134,26 @@ test("within-limit images make one request; overflow batches respect the model l
     assert.equal(one, 1); assert.equal(within.prepared.additionalRequests, 0);
   } finally { db.close(); }
 });
-test("invalid overflow never synthesizes a pretend combined answer and non-vision rejection is preflight", async () => {
+test("invalid overflow is retried, never saved and named as not looked at; non-vision rejection is preflight", async () => {
   const { db, store } = fixture();
   try {
     const chat = store.createChat("alice");
     const first = await image(store, chat.id, "a.png", "red");
     const second = await image(store, chat.id, "b.png", "blue");
     let calls = 0;
+    let final: FinalBody | undefined;
     const result = await send(store, chat.id, [first.file.id, second.file.id], async input => {
-      calls++; input.onReplace('{"images":[]}');
+      calls++;
+      const body = JSON.parse(input.prompt);
+      if (isAnalysis(body)) { input.onReplace('{"images":[]}'); return; }
+      final = body;
+      input.onDelta("a.png is red; b.png couldn't be looked at.");
     });
-    assert.equal(calls, 1); assert.equal(result.last.status, "error");
-    assert.equal(result.last.content, ""); assert.equal(store.attachments("alice", chat.id).filter(file => file.messageId).length, 2);
-    assert.equal((db.prepare("SELECT count(*) n FROM app_image_analysis").get() as { n: number }).n, 0);
+    assert.equal(calls, 4, "Three tries for the lone overflow photo, then the combined reply");
+    assert.equal(result.last.status, "complete");
+    assert.ok(final!.unavailableFiles.some(file => file.name === "b.png" && /couldn't be looked at/.test(file.status)));
+    assert.equal(store.attachments("alice", chat.id).filter(file => file.messageId).length, 2);
+    assert.equal(savedCount(db), 0);
     const textModel = { ...model, capabilities: { ...model.capabilities, supports: { vision: false, reasoningEffort: false } } };
     const pending = await image(store, chat.id, "c.png", "green");
     assert.throws(() => prepareImageTurn(store, "alice", chat.id, "look", [pending.file.id], textModel, async () => {}), /vision/);
@@ -157,6 +179,168 @@ test("cancellation stops the remaining image requests but preserves completed an
     assert.equal(store.messages("alice", chat.id).at(-1)?.status, "cancelled");
     assert.equal((db.prepare("SELECT count(*) n FROM app_image_analysis").get() as { n: number }).n, 1);
     assert.equal(store.attachments("alice", chat.id).filter(file => file.messageId).length, 3);
+  } finally { db.close(); }
+});
+test("a batch that returns broken JSON is tried again and saved; progress names the photos being looked at", async () => {
+  const { db, store } = fixture();
+  try {
+    const chat = store.createChat("alice");
+    const photos = await photoSet(store, chat.id, 7);
+    let calls = 0, broken = false;
+    const result = await send(store, chat.id, photos.map(photo => photo.file.id), async input => {
+      calls++;
+      const body = JSON.parse(input.prompt);
+      if (!isAnalysis(body)) { input.onDelta("All seven photos compared."); return; }
+      if (!broken) { broken = true; input.onReplace('{"images":[{"id":'); return; }
+      input.onReplace(analyses(body));
+    }, withLimit(2));
+    assert.equal(result.prepared.additionalRequests, 3);
+    assert.equal(calls, 5, "Three batches, one of them twice, then the combined reply");
+    assert.equal(result.last.status, "complete");
+    assert.equal(savedCount(db), 5);
+    assert.deepEqual(stages(result.events), ["Looking at photos 3–4 of 7", "Looking at photos 3–4 of 7 again", "Looking at photos 5–6 of 7", "Looking at photo 7 of 7", "Combining all attachments into one reply"]);
+  } finally { db.close(); }
+});
+test("a batch that keeps failing is looked at photo by photo; one that still fails is skipped and named, and the reply is still written", async () => {
+  const { db, store } = fixture();
+  try {
+    const chat = store.createChat("alice");
+    const photos = await photoSet(store, chat.id, 4);
+    const requests: string[][] = [];
+    const notices: string[] = [];
+    const audits: string[] = [];
+    let final: FinalBody | undefined;
+    const result = await send(store, chat.id, photos.map(photo => photo.file.id), async input => {
+      const body = JSON.parse(input.prompt);
+      if (!isAnalysis(body)) { final = body; input.onDelta("Three photos compared; d.png couldn't be looked at."); return; }
+      requests.push(names(body));
+      if (body.files.length > 1) { input.onReplace('{"images":[{"id":'); return; }
+      input.onReplace(body.files[0].name === "d.png" ? "I can't describe this one." : analyses(body));
+    }, withLimit(2), "Compare", { onSkipped: (_images, notice, reply) => { assert.ok(reply.assistantMessageId); notices.push(notice); } },
+    (id, outcome, reason) => audits.push(`${photos.findIndex(photo => photo.file.id === id)}:${outcome}:${reason}`));
+    assert.deepEqual(requests, [["c.png", "d.png"], ["c.png", "d.png"], ["c.png", "d.png"], ["c.png"], ["d.png"]]);
+    assert.equal(result.last.status, "complete");
+    assert.match(result.last.content, /d\.png couldn't be looked at/);
+    assert.equal(savedCount(db), 1);
+    assert.deepEqual(final!.unavailableFiles, [{ name: "d.png", status: "couldn't be looked at (analysing it failed); tell the user" }]);
+    assert.deepEqual(final!.imageContext.map(entry => [entry.name, entry.evidence]), [["a.png", "attached_pixels"], ["b.png", "attached_pixels"], ["c.png", "saved_ai_analysis"], ["d.png", "prior_conversation_only"]]);
+    assert.deepEqual(result.prepared.skipped, [{ id: photos[3].file.id, fileId: photos[3].file.id, name: "d.png", position: 4, total: 4, earlier: false }]);
+    assert.deepEqual(notices, ["Couldn't look at 1 photo, so the reply doesn't cover it: d.png."]);
+    assert.ok(audits.includes("3:error:analysis_skipped"));
+    assert.deepEqual(stages(result.events), [
+      "Looking at photos 3–4 of 4", "Looking at photos 3–4 of 4 again", "Looking at photos 3–4 of 4 again",
+      "Looking at photo 3 of 4 again", "Looking at photo 4 of 4 again", "Couldn't look at photo 4 of 4 (d.png); going on without it",
+      "Combining all attachments into one reply (1 photo couldn't be looked at)",
+    ]);
+  } finally { db.close(); }
+});
+test("Stop while photos are being tried again ends the reply at once, with no more requests", async () => {
+  const { db, store } = fixture();
+  try {
+    const chat = store.createChat("alice");
+    const photos = await photoSet(store, chat.id, 4);
+    const files = photos.map(photo => photo.file.id);
+    const stop = new AbortController();
+    let calls = 0;
+    const prepared = prepareImageTurn(store, "alice", chat.id, "Compare", files, withLimit(2), async input => {
+      calls++;
+      if (JSON.parse(input.prompt).files.length === 1) stop.abort();
+      input.onReplace("not the JSON that was asked for");
+    });
+    await createChatStream(store, "alice", chat.id, "Compare", model.id, files, prepared.prompt, prepared.runner, stop.signal).text();
+    assert.equal(calls, 4, "Three batch tries and the first photo on its own; nothing after Stop");
+    assert.equal(store.messages("alice", chat.id).at(-1)?.status, "cancelled");
+    assert.deepEqual(prepared.skipped, []);
+    assert.equal(savedCount(db), 0);
+  } finally { db.close(); }
+});
+test("when Copilot itself keeps failing, the reply ends after three requests instead of trying every photo", async () => {
+  const { db, store } = fixture();
+  try {
+    const chat = store.createChat("alice");
+    const photos = await photoSet(store, chat.id, 9);
+    const files = photos.map(photo => photo.file.id);
+    let calls = 0;
+    const prepared = prepareImageTurn(store, "alice", chat.id, "Compare", files, withLimit(2), async () => { calls++; throw new Error("Copilot request failed"); });
+    await createChatStream(store, "alice", chat.id, "Compare", model.id, files, prepared.prompt, prepared.runner, new AbortController().signal).text();
+    assert.equal(calls, 3, "No photo-by-photo tries and no final reply once Copilot has failed three times in a row");
+    assert.equal(store.messages("alice", chat.id).at(-1)?.status, "error");
+    assert.equal(savedCount(db), 0);
+  } finally { db.close(); }
+});
+test("after a reply ends early, the next reply first finishes that message's photos without a saved analysis, reusing saved ones", async () => {
+  const { db, store } = fixture();
+  try {
+    const chat = store.createChat("alice");
+    const photos = await photoSet(store, chat.id, 5);
+    const files = photos.map(photo => photo.file.id);
+    const two = withLimit(2);
+    // a and b go with the reply itself; c and d are saved; Stop comes while e is being looked at.
+    const stop = new AbortController();
+    const first = prepareImageTurn(store, "alice", chat.id, "Compare all five", files, two, async input => {
+      const body = JSON.parse(input.prompt);
+      if (body.files.length === 1) { stop.abort(); return; }
+      input.onReplace(analyses(body));
+    });
+    await createChatStream(store, "alice", chat.id, "Compare all five", two.id, files, first.prompt, first.runner, stop.signal).text();
+    assert.equal(store.messages("alice", chat.id).at(-1)?.status, "cancelled");
+    assert.equal(savedCount(db), 2);
+    assert.equal(prepareImageTurn(store, "alice", chat.id, "Go on", [], two, async () => {}, undefined, null, { resume: false }).additionalRequests, 0);
+    const requests: string[][] = [];
+    let final: FinalBody | undefined;
+    const next = await send(store, chat.id, [], async input => {
+      const body = JSON.parse(input.prompt);
+      if (!isAnalysis(body)) { final = body; input.onDelta("Four compared; e.png couldn't be looked at."); return; }
+      requests.push(names(body));
+      assert.match(body.conversation.at(-1).content, /Compare all five\nTheir latest message: Go on/);
+      input.onReplace(names(body).includes("e.png") ? "{" : analyses(body));
+    }, two, "Go on");
+    assert.equal(next.prepared.additionalRequests, 2);
+    assert.deepEqual(requests, [["a.png", "b.png"], ["e.png"], ["e.png"], ["e.png"]], "Saved c and d are reused; a lone photo gets three tries");
+    assert.deepEqual(stages(next.events), [
+      "Looking at photos 1–2 of 5 from your earlier message", "Looking at photo 5 of 5 from your earlier message",
+      "Looking at photo 5 of 5 from your earlier message again", "Looking at photo 5 of 5 from your earlier message again",
+      "Couldn't look at photo 5 of 5 from your earlier message (e.png); going on without it", "Combining all attachments into one reply (1 photo couldn't be looked at)",
+    ]);
+    assert.deepEqual(next.prepared.skipped.map(image => [image.name, image.position, image.total, image.earlier]), [["e.png", 5, 5, true]]);
+    assert.deepEqual(final!.imageContext.map(entry => [entry.name, entry.evidence, entry.current]), [
+      ["a.png", "saved_ai_analysis", false], ["b.png", "saved_ai_analysis", false], ["c.png", "saved_ai_analysis", false],
+      ["d.png", "saved_ai_analysis", false], ["e.png", "prior_conversation_only", false],
+    ]);
+    assert.ok(final!.unavailableFiles.some(file => file.name === "e.png"));
+    assert.equal(next.last.status, "complete");
+    assert.equal(savedCount(db), 4);
+    // That reply finished, so the next one doesn't try e.png yet again.
+    assert.equal(prepareImageTurn(store, "alice", chat.id, "Thanks", [], two, async () => {}).additionalRequests, 0);
+  } finally { db.close(); }
+});
+test("a Retry of a failed reply (an edit keeping its photos) looks only at the photos still without a saved analysis", async () => {
+  const { db, store } = fixture();
+  try {
+    const chat = store.createChat("alice");
+    const photos = await photoSet(store, chat.id, 4);
+    const files = photos.map(photo => photo.file.id);
+    // a goes with the reply; b and d are saved; c fails every try and is skipped; then the combined reply fails.
+    const failed = await send(store, chat.id, files, async input => {
+      const body = JSON.parse(input.prompt);
+      if (!isAnalysis(body)) throw new Error("Copilot request failed");
+      input.onReplace(names(body).includes("c.png") ? "{" : analyses(body));
+    }, model, "Compare");
+    assert.equal(failed.last.status, "error");
+    assert.equal(savedCount(db), 2);
+    const asked = store.messages("alice", chat.id).at(-2)!;
+    const requests: string[][] = [];
+    const retry = await send(store, chat.id, [], async input => {
+      const body = JSON.parse(input.prompt);
+      if (!isAnalysis(body)) { input.onDelta("All four compared."); return; }
+      requests.push(names(body));
+      input.onReplace(analyses(body));
+    }, model, "Compare", { editOf: asked.id, keepFileIds: files });
+    assert.equal(retry.prepared.additionalRequests, 1);
+    assert.deepEqual(requests, [["c.png"]]);
+    assert.deepEqual(stages(retry.events), ["Looking at photo 3 of 4", "Combining all attachments into one reply"]);
+    assert.equal(retry.last.status, "complete");
+    assert.equal(savedCount(db), 3);
   } finally { db.close(); }
 });
 test("analysis-table migration preserves populated old rows and deletion cascades only to owned analyses", async () => {
