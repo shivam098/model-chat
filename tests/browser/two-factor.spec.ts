@@ -6,6 +6,7 @@ import path from "node:path";
 import { Store } from "../../lib/store";
 import { AccessService } from "../../lib/access";
 import { totp } from "../totp";
+import { signUp } from "./accounts";
 
 const password = "Test-only password! 48291";
 const shots = process.env.CODING_SCREENS_DIR;
@@ -30,12 +31,7 @@ test("two-step verification: superuser turns it on, signs in with a code or a ba
   const errors: string[] = [];
   page.on("pageerror", error => errors.push(error.message));
   const email = `owner-${randomUUID()}@example.test`;
-  await page.goto("/");
-  await page.getByRole("button", { name: "Create an account", exact: true }).click();
-  await page.getByLabel("Email", { exact: true }).fill(email);
-  await page.getByLabel("Password", { exact: true }).fill(password);
-  await page.getByRole("button", { name: "Create account", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "Start with a question or a file" })).toBeVisible();
+  await signUp(page, email, password);
   expect((await page.request.post("/api/auth/two-factor/enable", { headers: { origin: "http://127.0.0.1:3211" }, data: { password } })).status(), "Ordinary accounts can't turn it on").toBe(403);
   const db = new Database(path.join(process.env.MODEL_CHAT_TEST_DATA_DIR!, "model-chat.db"));
   try { new AccessService(new Store(db)).setRoleLocally(email, "superuser"); } finally { db.close(); }

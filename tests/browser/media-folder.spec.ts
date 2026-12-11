@@ -8,6 +8,7 @@ import { Store } from "../../lib/store";
 import { AccessService } from "../../lib/access";
 import { UploadStore } from "../../lib/upload-store";
 import { mediaDay } from "../../lib/media-store";
+import { signUpRequest } from "./accounts";
 
 // The media folder from the browser: an upload lands in the chat's folder, a file moved there shows as missing until Rescan
 // finds it, and a deleted chat's files are kept under Deleted chats and listed in the index. No model calls.
@@ -36,7 +37,7 @@ test("uploads land in the chat's media folder; moved files show as missing until
   await page.route("**/api/models", route => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ models, authenticated: true }) }));
   await page.setViewportSize({ width: 1280, height: 900 });
   const email = `media-${randomUUID().slice(0, 8)}@example.test`;
-  const signup = await page.request.post("/api/auth/sign-up/email", { headers: { origin }, data: { email, password: "Synthetic media test pass! 7719" } });
+  const signup = await signUpRequest(page.request, { email, password: "Synthetic media test pass! 7719" }, origin);
   expect(signup.status()).toBe(200);
   const owner = (await signup.json()).user as { id: string };
 

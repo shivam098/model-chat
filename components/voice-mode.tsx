@@ -10,7 +10,7 @@ import {
   type VoiceAway, type VoiceDevice, type VoicePreferences, type VoiceTurnMetrics,
 } from "@/lib/voice-client";
 
-type Api = <T>(url: string, init?: RequestInit) => Promise<T>;
+export type Api = <T>(url: string, init?: RequestInit) => Promise<T>;
 export type VoicePhase = "connecting" | "listening" | "thinking" | "speaking" | "paused" | "reconnecting" | "error";
 type Visual = "off" | "camera" | "screen";
 type Facing = "user" | "environment";
@@ -40,7 +40,7 @@ const clean = (text: string | null | undefined, max: number) => (text ?? "").rep
 function standaloneApp() {
   return Boolean(window.matchMedia?.("(display-mode: standalone)").matches || (navigator as Navigator & { standalone?: boolean }).standalone);
 }
-function thisDevice(): VoiceDevice { return voiceDevice(navigator.userAgent, navigator.platform, navigator.maxTouchPoints); }
+export function thisDevice(): VoiceDevice { return voiceDevice(navigator.userAgent, navigator.platform, navigator.maxTouchPoints); }
 const AUDIT_DEVICE = { iphone: "iphone", android: "phone", computer: "computer" } as const;
 /** An error's name for the audit: the HTTP status for a request Model Chat refused, otherwise the browser's own name. */
 export function failureName(error: unknown) {
@@ -62,9 +62,9 @@ export function voiceDiagnostic(api: Api, d: { outcome: "connected" | "failed" |
   // keepalive only when voice chat is closing (the page may be going too): an ordinary request otherwise, the same as every other one.
   return api("/api/voice/diagnostic", { method: "POST", body: JSON.stringify(body), keepalive: d.outcome === "abandoned" }).then(() => undefined, () => undefined);
 }
-/** How a Dictate attempt (the browser's own speech recognition) ended, for the audit (voice.dictation); never what was said. */
-export function dictationDiagnostic(api: Api, d: { outcome: "ended" | "failed"; error?: string | null; ms: number; heard: boolean }) {
-  const body = { outcome: d.outcome, error: clean(d.error, 40), ms: Math.min(Math.max(0, Math.round(d.ms)), 24 * 3_600_000), heard: d.heard, standalone: standaloneApp(), device: AUDIT_DEVICE[thisDevice()] };
+/** How a Dictate attempt ended and which engine heard it (this PC's or the browser's), for the audit (voice.dictation); never what was said. */
+export function dictationDiagnostic(api: Api, d: { outcome: "ended" | "failed"; engine: "local" | "browser"; error?: string | null; ms: number; heard: boolean }) {
+  const body = { outcome: d.outcome, engine: d.engine, error: clean(d.error, 40), ms: Math.min(Math.max(0, Math.round(d.ms)), 24 * 3_600_000), heard: d.heard, standalone: standaloneApp(), device: AUDIT_DEVICE[thisDevice()] };
   return api("/api/voice/dictation", { method: "POST", body: JSON.stringify(body) }).then(() => undefined, () => undefined);
 }
 
@@ -103,13 +103,14 @@ export function unlockVoiceAudio(): AudioContext | null {
 }
 
 /** The microphone tap: an AudioWorklet (or, where that's missing, a ScriptProcessor), one per AudioContext. */
-interface Capture { node: AudioNode; listener: ((samples: Float32Array) => void) | null; kind: "audioworklet" | "scriptprocessor"; fallback?: string }
+export interface Capture { node: AudioNode; listener: ((samples: Float32Array) => void) | null; kind: "audioworklet" | "scriptprocessor"; fallback?: string }
 /** Loading the worklet normally takes milliseconds; on an iPhone whose audio was interrupted it can never finish. */
 const WORKLET_MS = 4000;
 const captures = new WeakMap<AudioContext, Promise<Capture>>();
 /** Contexts whose worklet loaded but never delivered sound: they use the ScriptProcessor from then on. */
 const silentWorklets = new WeakSet<AudioContext>();
-function captureFor(context: AudioContext) {
+/** The microphone tap for this AudioContext (shared by voice chat and Dictate): created once, reused after. */
+export function captureFor(context: AudioContext) {
   let made = captures.get(context);
   if (!made) {
     made = createCapture(context);
@@ -117,6 +118,12 @@ function captureFor(context: AudioContext) {
     made.catch(() => captures.delete(context));
   }
   return made;
+}
+/** The worklet loaded but delivers no sound: this context uses the ScriptProcessor from now on (a new capture). */
+export function scriptProcessorCapture(context: AudioContext) {
+  silentWorklets.add(context);
+  captures.delete(context);
+  return captureFor(context);
 }
 async function createCapture(context: AudioContext): Promise<Capture> {
   const capture: Capture = { node: context.destination, listener: null, kind: "scriptprocessor" };
@@ -178,7 +185,7 @@ const errorName = (error: unknown) => (error as { name?: string } | null)?.name 
 const isAbort = (error: unknown) => errorName(error) === "AbortError";
 const statusOf = (error: unknown) => (error as { status?: number } | null)?.status;
 const errorText = (error: unknown) => error instanceof Error ? error.message : "Something went wrong.";
-function withTimeout<T>(promise: Promise<T>, ms: number) {
+export function withTimeout<T>(promise: Promise<T>, ms: number) {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => reject(new DOMException("Model Chat didn't answer in time.", "TimeoutError")), ms);
     promise.then(value => { clearTimeout(timer); resolve(value); }, error => { clearTimeout(timer); reject(error); });
@@ -207,7 +214,7 @@ function whenOnline(signal: AbortSignal) {
     signal.addEventListener("abort", stop, { once: true });
   });
 }
-async function retry<T>(run: () => Promise<T>, signal: AbortSignal, attempts = 5): Promise<T> {
+export async function retry<T>(run: () => Promise<T>, signal: AbortSignal, attempts = 5): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     try { return await run(); }
     catch (error) {
@@ -217,7 +224,7 @@ async function retry<T>(run: () => Promise<T>, signal: AbortSignal, attempts = 5
     }
   }
 }
-function uuid() {
+export function uuid() {
   if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
   const bytes = crypto.getRandomValues(new Uint8Array(16));
   bytes[6] = (bytes[6] & 0x0f) | 0x40;
@@ -225,7 +232,7 @@ function uuid() {
   const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
-function stopStream(stream: MediaStream) {
+export function stopStream(stream: MediaStream) {
   for (const track of stream.getTracks()) { track.onended = null; track.onmute = null; track.stop(); }
 }
 /** The audio inputs, to tell a real device change (a headset plugged in) from the list merely refreshing. */

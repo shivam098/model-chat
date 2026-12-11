@@ -7,6 +7,7 @@ import { Store } from "../../lib/store";
 import { AccessService } from "../../lib/access";
 import type { ChatDetail, Message } from "../../lib/contracts";
 import { chooseThinking, modelButton, selectModel } from "./helpers";
+import { signUp as createAccount } from "./accounts";
 
 // Real Copilot calls (about six prompts plus their tool follow-ups): thinking levels on a GPT and a Claude model, one full deep research
 // run that keeps going after its tab is closed, and one that is stopped. Opt-in:
@@ -25,11 +26,7 @@ async function shot(page: Page, name: string, fullPage = false) {
   await page.screenshot({ path: path.join(shots, `${name}.png`), fullPage, animations: "disabled" });
 }
 async function signUp(page: Page, address: string) {
-  await page.goto("/");
-  await page.getByRole("button", { name: "Create an account", exact: true }).click();
-  await page.getByLabel("Email", { exact: true }).fill(address);
-  await page.getByLabel("Password", { exact: true }).fill(password);
-  await page.getByRole("button", { name: "Create account", exact: true }).click();
+  await createAccount(page, address, password);
   await expect(page.getByLabel("Message", { exact: true })).toBeVisible();
 }
 const chatIdOf = (page: Page) => new URL(page.url()).searchParams.get("chat")!;

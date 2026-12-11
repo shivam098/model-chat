@@ -1,5 +1,6 @@
 import { test, expect } from "@playwright/test";
 import { randomUUID } from "node:crypto";
+import { signUpRequest } from "./accounts";
 
 const origin = "http://127.0.0.1:3211";
 
@@ -11,7 +12,7 @@ test("dark by default; light is remembered per browser; the lamp effect stays st
   expect(await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme)).toBe("dark");
   await expect(page.locator(".auth-page .lamp")).toHaveAttribute("data-mode", "live");
 
-  const response = await page.request.post("/api/auth/sign-up/email", { headers: { origin }, data: { email: `theme-${randomUUID().slice(0, 8)}@example.test`, password: "Synthetic theme pass 5521" } });
+  const response = await signUpRequest(page.request, { email: `theme-${randomUUID().slice(0, 8)}@example.test`, password: "Synthetic theme pass 5521" }, origin);
   expect(response.status()).toBe(200);
   await page.goto("/");
   await expect(page.locator(".main-panel.empty .lamp")).toHaveAttribute("data-mode", "live");

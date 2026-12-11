@@ -16,8 +16,9 @@ import { ModelPicker } from "./model-picker";
 import { ImagePlaceholder, ImageTile, isImageFile } from "./image-view";
 import { ACTIVE_RESEARCH, ResearchCard } from "./research-card";
 import { ThreadNav } from "./thread-nav";
-import { VoiceMode, dictationDiagnostic, readSavedPreferences, savePreferences, unlockVoiceAudio, voiceDiagnostic, voiceLabel, voiceUnlockError } from "./voice-mode";
-import { LineSplitter, VOICE_CHAT_HINT, VOICE_SPEED, chooseVoice, pcm16Base64ToFloat32, voiceBlocked } from "@/lib/voice-client";
+import { VoiceMode, dictationDiagnostic, failureName, readSavedPreferences, savePreferences, thisDevice, unlockVoiceAudio, voiceDiagnostic, voiceLabel, voiceUnlockError } from "./voice-mode";
+import { DictationProblem, LocalDictation, type DictationPhase } from "./local-dictation";
+import { DICTATION_MAX_MS, LineSplitter, VOICE_CHAT_HINT, VOICE_SPEED, chooseVoice, insertDictation, pcm16Base64ToFloat32, voiceBlocked, voiceFailure } from "@/lib/voice-client";
 import { isThinkingLevel, nearestLevel, THINKING_LABELS, type ThinkingLevel } from "@/lib/thinking";
 import { THEME_STORAGE_KEY, type Theme } from "@/lib/theme";
 import { softwareRendering } from "@/lib/render-tier";
@@ -197,6 +198,9 @@ export function ChatApp() {
   const [listening, setListening] = useState(false);
   const [interim, setInterim] = useState("");
   const [dictationAvailable, setDictationAvailable] = useState(false);
+  /** Dictate with this PC's speech engine: what it's doing, since when, and the seconds recorded so far. */
+  const [dictating, setDictating] = useState<{ phase: DictationPhase; since: number } | null>(null);
+  const [dictationSeconds, setDictationSeconds] = useState(0);
   const [speechAvailable, setSpeechAvailable] = useState(false);
   const [speaking, setSpeaking] = useState<string | null>(null);
   const [voiceConsent, setVoiceConsent] = useState(false);
@@ -229,6 +233,8 @@ export function ChatApp() {
   const fileInput = useRef<HTMLInputElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
   const recognition = useRef<Dictation | null>(null);
+  const localDictation = useRef<LocalDictation | null>(null);
+  const dictationLevel = useRef<HTMLSpanElement>(null);
   /** Dictation was stopped with its button, so ending without words isn't a problem worth a notice. */
   const dictationStopped = useRef(false);
   const generation = useRef<AbortController | null>(null);
@@ -272,6 +278,8 @@ export function ChatApp() {
   const modelAvailable = models.some(m => m.id === selectedModel);
   // Why a tap on Voice chat can't start it now (it says so rather than doing nothing).
   const voiceBlock = voiceBlocked({ loading: composeLocked, replyRunning, modelsLoading: modelLoading, models: models.length, modelAvailable });
+  // Dictate uses this PC's speech engine where it's set up (never while acting as another user); otherwise the browser's service.
+  const dictationEngine = voiceInfo?.available && !acting ? "local" : dictationAvailable ? "browser" : null;
   const newImageCount = readyPending.reduce((count, file) => count + (file.mimeType?.startsWith("image/") ? 1 : file.frameCount || 0), 0);
   const imageLimit = models.find(model => model.id === selectedModel)?.maxImages || 0;
   const extraImageRequests = imageLimit ? Math.ceil(Math.max(0, newImageCount - imageLimit) / imageLimit) : 0;
@@ -289,6 +297,12 @@ export function ChatApp() {
   // Voice chat is for ordinary chats, never while acting as another user.
   const voiceAvailable = Boolean(voiceInfo?.available) && !codeChat && !acting;
   useEffect(() => { if (!voiceAvailable) setVoiceAudio(null); }, [voiceAvailable]);
+  useEffect(() => {
+    if (dictating?.phase !== "recording") return;
+    const since = Date.now();
+    const timer = setInterval(() => setDictationSeconds(Math.floor((Date.now() - since) / 1000)), 500);
+    return () => clearInterval(timer);
+  }, [dictating?.phase]);
   useEffect(() => () => { void voiceAudio?.close().catch(() => undefined); }, [voiceAudio]);
   function api<T>(url: string, init?: RequestInit) {
     const subject = userRef.current?.id;
@@ -518,6 +532,10 @@ export function ChatApp() {
     recognition.current = null;
     current?.abort();
     setListening(false); setInterim("");
+    const local = localDictation.current;
+    localDictation.current = null;
+    local?.cancel();
+    setDictating(null);
   }
   function clearAccount() {
     generation.current?.abort();
@@ -1147,6 +1165,64 @@ export function ChatApp() {
       clearAccount();
     } catch (error) { report(error); }
   }
+  /**
+   * Dictate with this PC's speech engine: no privacy note (the audio goes only to this PC, and isn't kept). Called in the tap, which
+   * also starts sound on iPhones. Stops on Stop, after 1.5 s of silence or at the time limit; the words go in at the cursor.
+   */
+  function startLocalDictation() {
+    if (localDictation.current) return;
+    const audio = unlockVoiceAudio();
+    if (!audio) {
+      const reason = voiceUnlockError();
+      setNotice(`This browser wouldn't start sound for dictation${reason && reason !== "NoAudioContext" ? ` (${reason})` : ""}. Reload Model Chat and try again, or type instead.`);
+      if (!acting) void dictationDiagnostic(api, { outcome: "failed", engine: "local", error: reason || "NoAudioContext", ms: 0, heard: false });
+      return;
+    }
+    stopSpeaking();
+    const epoch = workspaceEpoch.current;
+    const owner = userRef.current?.id;
+    const selectedChat = selection.current;
+    const began = performance.now();
+    const engine = new LocalDictation(audio, api, {
+      phase: phase => { if (localDictation.current === engine) setDictating(state => ({ phase, since: state?.since ?? Date.now() })); },
+      level: value => dictationLevel.current?.style.setProperty("--level", value.toFixed(3)),
+    });
+    const current = () => localDictation.current === engine && epoch === workspaceEpoch.current && owner === userRef.current?.id && selectedChat === selection.current;
+    const audit = (outcome: "ended" | "failed", error: string | null, heard: boolean) => { void dictationDiagnostic(api, { outcome, engine: "local", error, ms: performance.now() - began, heard }); };
+    localDictation.current = engine;
+    setDictating({ phase: "starting", since: Date.now() }); setDictationSeconds(0); setNotice("");
+    void engine.run().then(result => {
+      if (!current()) return;
+      audit("ended", result.reason === "quiet" ? "no-speech" : null, Boolean(result.text));
+      const limit = result.reason === "limit" ? ` Dictation stops after ${DICTATION_MAX_MS / 1000} seconds; tap the microphone to carry on.` : "";
+      if (!result.text) {
+        setNotice(result.reason === "quiet" ? `Dictate didn't hear anything, so it stopped. Tap the microphone and start speaking, or type instead. ${VOICE_CHAT_HINT}`
+          : `Dictate didn't catch any words. Tap the microphone and try again, or type instead.${limit}`);
+        return;
+      }
+      // At the cursor (or in place of the selection), as typing would.
+      const box = composer.current;
+      const start = box?.selectionStart ?? draftRef.current.length;
+      const next = insertDictation(draftRef.current, start, box?.selectionEnd ?? start, result.text, LIMITS.inputCharacters);
+      draftRef.current = next.draft;
+      setDraft(next.draft);
+      setDraftState("saving");
+      requestAnimationFrame(() => { const node = composer.current; if (node && document.activeElement === node) node.setSelectionRange(next.caret, next.caret); });
+      if (next.cut) setNotice(`The message reached its ${LIMITS.inputCharacters.toLocaleString()}-character limit, so the dictated text was shortened. Review it before sending.`);
+      else if (limit) setNotice(limit.trim());
+    }, error => {
+      // A cancel has already cleared localDictation, so current() is false; an AbortError here is the microphone's ("in use").
+      if (!current()) return;
+      audit("failed", error instanceof DictationProblem ? error.code : failureName(error), false);
+      if (error instanceof RequestError && (error.status === 401 || error.code === "workspace-changed")) { report(error); return; }
+      setNotice(error instanceof DictationProblem ? error.message : voiceFailure({ status: error instanceof RequestError ? error.status : undefined, name: (error as { name?: string } | null)?.name,
+        message: error instanceof RequestError ? error.message : undefined, network: error instanceof TypeError || error instanceof SyntaxError, timeout: (error as { name?: string } | null)?.name === "TimeoutError" },
+      thisDevice(), "dictation").text);
+    }).finally(() => {
+      if (localDictation.current === engine) { localDictation.current = null; setDictating(null); }
+      void audio.close().catch(() => undefined);
+    });
+  }
   function startDictation() {
     if (!voiceConsent) { setVoiceDialog(true); return; }
     const Constructor = dictationConstructor(window as VoiceWindow);
@@ -1162,7 +1238,7 @@ export function ChatApp() {
     let heard = false;
     let failed: string | null = null;
     const hint = voiceAvailable ? ` ${VOICE_CHAT_HINT}` : "";
-    const audit = () => { if (!acting) void dictationDiagnostic(api, { outcome: failed ? "failed" : "ended", error: failed, ms: performance.now() - began, heard }); };
+    const audit = () => { if (!acting) void dictationDiagnostic(api, { outcome: failed ? "failed" : "ended", engine: "browser", error: failed, ms: performance.now() - began, heard }); };
     dictationStopped.current = false;
     instance.lang = navigator.language || "en-US"; instance.interimResults = true; instance.continuous = true;
     instance.onresult = event => {
@@ -1369,7 +1445,7 @@ export function ChatApp() {
         {sample.id === "budget" ? <FileText size={16} /> : sample.id === "writing" ? <Pencil size={16} /> : <MessageSquare size={16} />}
         <strong>{sample.title}</strong><span>{sample.description}</span><small>Load example draft <ArrowRight size={16} /></small>
       </button>)}</div>
-      <div className="settings-section"><h3><Mic size={16} /> Voice and files</h3><p>Dictate uses your browser&apos;s speech service, which may process audio online. Read aloud uses the host computer&apos;s voices when voice chat is set up there, otherwise your browser&apos;s. Uploaded recordings are different: their speech is transcribed locally with Whisper, and video adds up to four sampled frames. Review extracted text with the eye icon before sending.</p><p>Uploads are saved in parts and processed in the background. There is no preset total upload-size, media-duration, or processing-time cutoff. Keep chatting or switch conversations while processing; cancel or retry from the file card. Available disk space, safe-format/decoder budgets, and model context still apply. Large files use labeled excerpts in model requests; full extracted text is available in pages. Videos and images need a vision model. Sampled frames are not continuous video understanding. No files are executed.</p></div>
+      <div className="settings-section"><h3><Mic size={16} /> Voice and files</h3><p>{voiceInfo?.available ? <>Dictate turns your speech into text on the host computer, with the same speech engine as voice chat; the audio isn&apos;t kept or sent anywhere else. While acting as another user it uses your browser&apos;s speech service, which may process audio online.</> : <>Dictate uses your browser&apos;s speech service, which may process audio online.</>} Read aloud uses the host computer&apos;s voices when voice chat is set up there, otherwise your browser&apos;s. Uploaded recordings are different: their speech is transcribed locally with Whisper, and video adds up to four sampled frames. Review extracted text with the eye icon before sending.</p><p>Uploads are saved in parts and processed in the background. There is no preset total upload-size, media-duration, or processing-time cutoff. Keep chatting or switch conversations while processing; cancel or retry from the file card. Available disk space, safe-format/decoder budgets, and model context still apply. Large files use labeled excerpts in model requests; full extracted text is available in pages. Videos and images need a vision model. Sampled frames are not continuous video understanding. No files are executed.</p></div>
     </Dialog>}
   </>;
   if (booting) return <main className="boot"><Brand /><LoaderCircle className="spin" aria-label="Loading account" /></main>;
@@ -1559,14 +1635,27 @@ export function ChatApp() {
             onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send(); } }}
             onPaste={event => { if (event.clipboardData.files.length) { event.preventDefault(); void upload(event.clipboardData.files); } }} />
           {interim && <div className="interim" aria-live="polite">{interim}</div>}
+          {dictating && <div className="dictation-bar">
+            {dictating.phase === "recording" ? <span ref={dictationLevel} className="dictation-level" aria-hidden="true"><span /></span> : <LoaderCircle className="spin" size={14} aria-hidden="true" />}
+            <span className="dictation-text" role="status">{dictating.phase === "starting" ? "Starting the microphone\u2026" : dictating.phase === "recording" ? "Listening\u2026 pause or tap Stop" : "Writing out what you said\u2026"}</span>
+            {dictating.phase === "recording" && <span className="dictation-time" aria-hidden="true">{`${Math.floor(dictationSeconds / 60)}:${String(dictationSeconds % 60).padStart(2, "0")}`}</span>}
+            {dictating.phase !== "transcribing" && <button type="button" className="text-button" onClick={() => localDictation.current?.stop("user")}>Stop</button>}
+            <IconButton label="Cancel dictation" onClick={stopDictation}><X size={14} /></IconButton>
+          </div>}
           <div className="composer-tools">
             <div className="tool-group">
               <input type="file" accept={FILE_ACCEPT} multiple ref={fileInput} className="sr-only" tabIndex={-1} onChange={event => void upload(event.target.files)} />
               {codeChat ? <button type="button" className="project-chip" title={`${detail!.chat.projectPath}. Open the workspace panel.`} onClick={() => setCodePanel(tab => tab ? null : "changes")}><FolderOpen size={16} /><span>{folderName(detail!.chat.projectPath)}</span></button>
                 : <button type="button" className="icon-button tool" aria-label="Attach files" title="Attach files. You can also drop files here or paste images; Send includes all of them." onClick={() => fileInput.current?.click()} disabled={uploadLocked}>{uploading ? <LoaderCircle className="spin" size={18} /> : <Plus size={20} />}</button>}
-              <button type="button" className={`icon-button tool ${listening ? "active" : ""}`} aria-label={listening ? "Stop dictation" : "Dictate"} disabled={composeLocked || !dictationAvailable}
-                title={!dictationAvailable ? "Dictation unavailable in this browser; text chat works." : listening ? "Stop dictation" : "Dictate with your browser's speech service"}
-                onClick={() => { if (listening) { dictationStopped.current = true; recognition.current?.stop(); } else startDictation(); }}><Mic size={18} /></button>
+              <button type="button" className={`icon-button tool ${listening || dictating ? "active" : ""}`} aria-label={listening || dictating ? "Stop dictation" : "Dictate"} disabled={composeLocked || !dictationEngine}
+                title={!dictationEngine ? "Dictation unavailable in this browser; text chat works." : listening || dictating ? "Stop dictation"
+                  : dictationEngine === "local" ? "Dictate: your speech becomes text on Model Chat's computer" : "Dictate with your browser's speech service"}
+                onClick={() => {
+                  if (dictating) localDictation.current?.stop("user");
+                  else if (listening) { dictationStopped.current = true; recognition.current?.stop(); }
+                  else if (dictationEngine === "local") startLocalDictation();
+                  else startDictation();
+                }}><Mic size={18} /></button>
               {webInfo?.enabled && !codeChat && <span className="web-chip" title="Web search is on: the model can search the web for current information and cite its sources.">
                 <Globe size={14} aria-hidden="true" /><span>Web</span></span>}
               {researchAvailable && <button type="button" className="research-chip" aria-pressed={researchMode} disabled={composeLocked}
@@ -1670,7 +1759,7 @@ export function ChatApp() {
       {actor?.appRole === "superuser" && !acting && codeStatus && <div className="settings-section"><h3><ShieldCheck size={16} /> Two-step verification</h3><TwoFactorSettings status={codeStatus} api={api} onChanged={() => void api<CodingStatus>("/api/code/status").then(setCodeStatus).catch(report)} /></div>}
       <div className="settings-section"><h3><Mic size={16} /> Local audio/video processing</h3><p>{mediaInfo?.message || "Checking local media configuration..."} {mediaInfo?.ready && <>Whisper model: {mediaInfo.model}, running on this computer&apos;s CPU.</>}</p><p>MP3, WAV, M4A, AAC, FLAC, OGG, OPUS, MP4, MOV, WEBM, MKV and AVI are accepted when their streams are decodable. Speech becomes a machine transcript; video also supplies up to four still frames. Copilot receives those extracted inputs when you press Send, not native audio/video. Transcription can be imperfect, and unsampled visual events may be missed.</p><p>One recording and one document can process at a time; others wait in a durable queue. No media-duration or overall-processing deadline is imposed. Long recordings are decoded/transcribed in bounded-memory windows, and processing may take a long time. Closing the browser does not discard accepted uploads. Interrupted jobs resume from the beginning after a server restart. Administrator-created delegated jobs stop if that administrator loses access or signs out. Transcription uses installed local packages/cached weights, without a speech API key. Public-link uploads pass through Cloudflare.</p></div>
       <div className="settings-section"><h3><ShieldCheck size={16} /> Administrator access</h3><p>The app superuser can view users&apos; chat sessions and files and act as a user to send messages or modify chats. An audit log records the real actor, effective user, action, object IDs, time and outcome—not prompt/file contents or credentials. {acting && <>You are still signed in as {actor?.email}; signing out ends that real login session.</>}</p></div>
-      <div className="settings-section"><h3><Mic size={16} /> Voice and passwords</h3><p>Dictation uses browser speech recognition, not a realtime audio model. Your browser may send microphone audio to its speech provider. {voiceInfo?.available ? <>Read aloud uses the host computer&apos;s own voices (below), not an online service.</> : <>Read-aloud uses your browser&apos;s voices, which may also use an online service.</>} Text works without either feature.</p>{voiceInfo?.available && <ReadAloudVoice status={voiceInfo} />}{voiceInfo?.available && <p><strong>Voice chat</strong> (the sound-wave button beside Send) is different: your speech becomes text on the host computer and only that text goes to the chat&apos;s Copilot model, which answers out loud with voices that also run on the host. Talk to interrupt. No recording is kept; spoken turns are saved in the chat like typed ones, marked with a microphone. With the camera or screen sharing on, a picture taken when you finish speaking goes with your words (models that can see images only).</p>}<p>No email verification, password reset, or recovery service is configured. Use a unique password and keep a local backup. A temporary shared preview is not production hosting.</p></div>
+      <div className="settings-section"><h3><Mic size={16} /> Voice and passwords</h3><p>{dictationEngine === "local" ? <>Dictate (the microphone by the message box) writes out what you say on the host computer, in English or Hindi, and puts it at the cursor for you to review: no browser speech service, and no recording is kept. It stops when you tap Stop, after 1.5 seconds of silence, or after {DICTATION_MAX_MS / 1000} seconds.</> : <>Dictation uses browser speech recognition, not a realtime audio model. Your browser may send microphone audio to its speech provider.</>} {voiceInfo?.available ? <>Read aloud uses the host computer&apos;s own voices (below), not an online service.</> : <>Read-aloud uses your browser&apos;s voices, which may also use an online service.</>} Text works without either feature.</p>{voiceInfo?.available && <ReadAloudVoice status={voiceInfo} />}{voiceInfo?.available && <p><strong>Voice chat</strong> (the sound-wave button beside Send) is different: your speech becomes text on the host computer and only that text goes to the chat&apos;s Copilot model, which answers out loud with voices that also run on the host. Talk to interrupt. No recording is kept; spoken turns are saved in the chat like typed ones, marked with a microphone. With the camera or screen sharing on, a picture taken when you finish speaking goes with your words (models that can see images only).</p>}<p>No email verification, password reset, or recovery service is configured. Use a unique password and keep a local backup. A temporary shared preview is not production hosting.</p></div>
       <button className="secondary-button logout" onClick={() => void logout()} disabled={uploading || demoLoading}><LogOut size={16} /> Sign out{busy ? " and stop reply" : ""}</button>
     </Dialog>}
     {rename && <Dialog title="Rename conversation" onClose={() => setRename(null)}><form onSubmit={saveTitle}><label className="field-label" htmlFor="chat-title">Conversation name</label><input autoFocus id="chat-title" maxLength={80} required value={editingTitle} onChange={event => setEditingTitle(event.target.value)} /><div className="dialog-actions"><button type="button" className="secondary-button" onClick={() => setRename(null)}>Cancel</button><button className="primary-button" disabled={!editingTitle.trim()}>Save name</button></div></form></Dialog>}

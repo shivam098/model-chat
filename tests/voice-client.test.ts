@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   PcmQueue, RecentAudio, Resampler, VoiceActivityDetector, base64ToBytes, bytesToBase64, floatToPcm16, pcm16Base64ToFloat32,
-  pcm16ToBytes, readPreferences, VOICE_WEB_DEFAULT, awayCaption, hiddenPolicy, voiceBlocked, voiceDevice, voiceFailure, type VadEvent,
+  pcm16ToBytes, readPreferences, VOICE_WEB_DEFAULT, awayCaption, hiddenPolicy, insertDictation, voiceBlocked, voiceDevice, voiceFailure, type VadEvent,
 } from "../lib/voice-client";
 
 const RATE = 16_000;
@@ -214,4 +214,29 @@ test("on return, voice chat shows the answer that went on in the background, and
   assert.equal(awayCaption(away, { id: "answer-2", text: "Paris is the capital.", status: "complete" }), "Answered while Model Chat was in the background: Paris is the capital.");
   assert.match(awayCaption(away, { id: "answer-2", text: "", status: "error" }), /stopped while Model Chat was in the background/);
   assert.match(awayCaption("lost", { id: "answer-1", text: "An older answer.", status: "complete" }), /may not have been answered.*ask again/);
+});
+
+test("dictated words go in at the cursor, with spaces where needed, within the message limit", () => {
+  assert.deepEqual(insertDictation("", 0, 0, "  hello   there "), { draft: "hello there", caret: 11, cut: false });
+  assert.deepEqual(insertDictation("Before after", 7, 7, "dinosaurs can fly"), { draft: "Before dinosaurs can fly after", caret: 25, cut: false });
+  assert.deepEqual(insertDictation("Say hi", 6, 6, "please"), { draft: "Say hi please", caret: 13, cut: false });
+  // Replaces a selection; no extra space before punctuation or the Devanagari full stop.
+  assert.equal(insertDictation("I like cats.", 7, 11, "dogs").draft, "I like dogs.");
+  assert.equal(insertDictation("नमस्ते।", 6, 6, "दोस्त").draft, "नमस्ते दोस्त।");
+  // A cursor beyond the text counts as the end; nothing heard changes nothing.
+  assert.equal(insertDictation("abc", 99, 99, "d").draft, "abc d");
+  assert.deepEqual(insertDictation("abc", 1, 2, "   "), { draft: "abc", caret: 2, cut: false });
+  // Within the limit: the words are cut to fit, and the caller says so.
+  assert.deepEqual(insertDictation("12345", 5, 5, "six seven", 10), { draft: "12345 six ", caret: 10, cut: true });
+});
+
+test("Dictate's failures say what to do in Dictate's own terms", () => {
+  assert.match(voiceFailure({ status: 404 }, "iphone", "dictation").text, /^Dictation's session ended.*Tap the microphone/);
+  assert.match(voiceFailure({ status: 413, message: "too long" }, "computer", "dictation").text, /at most 115 seconds/);
+  assert.match(voiceFailure({ name: "NotAllowedError" }, "iphone", "dictation").text, /Settings › Apps › Safari.*Then tap the microphone again\./);
+  assert.match(voiceFailure({ timeout: true }, "android", "dictation").text, /20 seconds.*tap the microphone again/);
+  assert.match(voiceFailure({ name: "WeirdError" }, "computer", "dictation").text, /^Dictation stopped \(WeirdError\)\. Tap the microphone again\.$/);
+  assert.equal(voiceFailure({ status: 401 }, "iphone", "dictation").action, "signin");
+  // Voice chat's wording is unchanged.
+  assert.match(voiceFailure({ name: "NotFoundError" }, "computer").text, /then tap Try again\.$/);
 });

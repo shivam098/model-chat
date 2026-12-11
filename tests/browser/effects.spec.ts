@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { Store } from "../../lib/store";
+import { signUpRequest } from "./accounts";
 
 // Measures what the lamp-light effect and the working message box cost on this computer, and records the hero effect.
 // Opt-in, no model calls, Windows only (reads process CPU times):
@@ -100,7 +101,7 @@ test("lamp light and working message box: CPU, smoothness and a short recording"
       results.push(await measure(context, profile, page, `sign-in, idle${animated ? " after the first 8 s" : ""}, ${effect}`, { warmup: 3000 }));
       if (animated) results.push(await measure(context, profile, page, "sign-in, pointer moving, animated", { during: p => pointerPath(p, seconds * 1000) }));
       if (!chatId) {
-        expect((await context.request.post("/api/auth/sign-up/email", { headers: { origin }, data: { email, password: "Synthetic effects pass 3317" } })).status()).toBe(200);
+        expect((await signUpRequest(context.request, { email, password: "Synthetic effects pass 3317" }, origin)).status()).toBe(200);
       } else {
         expect((await context.request.post("/api/auth/sign-in/email", { headers: { origin }, data: { email, password: "Synthetic effects pass 3317" } })).status()).toBe(200);
       }

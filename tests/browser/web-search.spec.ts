@@ -6,6 +6,7 @@ import path from "node:path";
 import { Store } from "../../lib/store";
 import { AccessService } from "../../lib/access";
 import { selectModel } from "./helpers";
+import { signUp as createAccount } from "./accounts";
 
 // Real Copilot replies with live web search, so it's opt-in (about four Copilot turns).
 test.skip(process.env.MODEL_CHAT_WEB_E2E !== "1", "Set MODEL_CHAT_WEB_E2E=1 to run the real web search flow.");
@@ -20,12 +21,7 @@ async function shot(page: Page, name: string) {
   await page.screenshot({ path: path.join(shots, `${name}.png`) });
 }
 async function signUp(page: Page, address: string) {
-  await page.goto("/");
-  await page.getByRole("button", { name: "Create an account", exact: true }).click();
-  await page.getByLabel("Email", { exact: true }).fill(address);
-  await page.getByLabel("Password", { exact: true }).fill(password);
-  await page.getByRole("button", { name: "Create account", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "Start with a question or a file" })).toBeVisible();
+  await createAccount(page, address, password);
 }
 async function ask(page: Page, text: string, onStage?: () => Promise<void>) {
   await page.getByLabel("Message", { exact: true }).fill(text);

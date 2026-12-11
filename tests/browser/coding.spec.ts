@@ -7,6 +7,7 @@ import path from "node:path";
 import { Store } from "../../lib/store";
 import { AccessService } from "../../lib/access";
 import { selectModel } from "./helpers";
+import { signUp as createAccount } from "./accounts";
 
 // One real Copilot turn that runs commands on this computer, so it's opt-in.
 test.skip(process.env.MODEL_CHAT_CODING_E2E !== "1", "Set MODEL_CHAT_CODING_E2E=1 and MODEL_CHAT_PROJECTS_DIR to run the real coding-mode flow.");
@@ -19,12 +20,7 @@ async function shot(page: Page, name: string) {
   await page.screenshot({ path: path.join(shots, `${name}.png`) });
 }
 async function signUp(page: Page, address: string) {
-  await page.goto("/");
-  await page.getByRole("button", { name: "Create an account", exact: true }).click();
-  await page.getByLabel("Email", { exact: true }).fill(address);
-  await page.getByLabel("Password", { exact: true }).fill(password);
-  await page.getByRole("button", { name: "Create account", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "Start with a question or a file" })).toBeVisible();
+  await createAccount(page, address, password);
 }
 const freePort = () => new Promise<number>(resolve => { const server = net.createServer().listen(0, "127.0.0.1", () => { const { port } = server.address() as net.AddressInfo; server.close(() => resolve(port)); }); });
 const isUp = async (port: number) => { try { return (await fetch(`http://127.0.0.1:${port}/`)).ok; } catch { return false; } };

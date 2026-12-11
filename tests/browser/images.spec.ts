@@ -9,6 +9,7 @@ import { Store } from "../../lib/store";
 import { AccessService } from "../../lib/access";
 import { UploadStore } from "../../lib/upload-store";
 import { detectOutput } from "../../lib/code-tool";
+import { signUpRequest } from "./accounts";
 
 /** Coding-mode project folders a test made in the system temp folder, removed after each test whether it passed or not. */
 const projects: string[] = [];
@@ -52,7 +53,7 @@ test("generated images show in the conversation with a full-screen view and down
   await page.route("**/api/models", route => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ models, authenticated: true }) }));
   await page.setViewportSize({ width: 1280, height: 900 });
   const email = `images-${randomUUID().slice(0, 8)}@example.test`;
-  const signup = await page.request.post("/api/auth/sign-up/email", { headers: { origin }, data: { email, password: "Synthetic image test pass! 5521" } });
+  const signup = await signUpRequest(page.request, { email, password: "Synthetic image test pass! 5521" }, origin);
   expect(signup.status()).toBe(200);
   const owner = (await signup.json()).user as { id: string };
   const svg = chart("#ffffff", "#2f8f5b");
@@ -173,7 +174,7 @@ test("generated images show in the conversation with a full-screen view and down
   // Another account can't load any of it.
   const other = await browser.newContext({ baseURL: origin });
   try {
-    expect((await other.request.post("/api/auth/sign-up/email", { headers: { origin }, data: { email: `images-other-${randomUUID().slice(0, 8)}@example.test`, password: "Another image test pass! 9134" } })).status()).toBe(200);
+    expect((await signUpRequest(other.request, { email: `images-other-${randomUUID().slice(0, 8)}@example.test`, password: "Another image test pass! 9134" }, origin)).status()).toBe(200);
     expect((await other.request.get(`/api/chats/${chatId}/files/${ids["logo.svg"]}/preview`)).status()).toBe(404);
     expect([403, 404]).toContain((await other.request.get(`/api/code/chats/${codeChat}/image?path=out%2Fchart.png`)).status());
   } finally { await other.close(); }

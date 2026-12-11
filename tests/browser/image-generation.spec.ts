@@ -6,6 +6,7 @@ import path from "node:path";
 import { Store } from "../../lib/store";
 import { AccessService } from "../../lib/access";
 import { selectModel } from "./helpers";
+import { signUp } from "./accounts";
 
 // Real Copilot image generation (one picture and one edit, each a chat turn plus an image-model call), so it's opt-in.
 test.skip(process.env.MODEL_CHAT_IMAGE_E2E !== "1", "Set MODEL_CHAT_IMAGE_E2E=1 to make one real picture and one edit with Copilot's image model.");
@@ -40,12 +41,7 @@ test("a real picture and an edit with Copilot's image model, shown in the chat a
   page.on("pageerror", error => errors.push(error.message));
   await page.setViewportSize({ width: 1440, height: 900 });
   const email = `images-${randomUUID().slice(0, 8)}@example.test`;
-  await page.goto("/");
-  await page.getByRole("button", { name: "Create an account", exact: true }).click();
-  await page.getByLabel("Email", { exact: true }).fill(email);
-  await page.getByLabel("Password", { exact: true }).fill(password);
-  await page.getByRole("button", { name: "Create account", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "Start with a question or a file" })).toBeVisible();
+  await signUp(page, email, password);
   let db = new Database(path.join(data, "model-chat.db"));
   try { new AccessService(new Store(db)).setRoleLocally(email, "superuser"); } finally { db.close(); }
   await page.reload();

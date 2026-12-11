@@ -4,6 +4,7 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { Store } from "../../lib/store";
+import { signUpRequest } from "./accounts";
 
 // Thinking levels chosen by touch at phone sizes, in WebKit and Chromium (Edge), without model calls. A tapped level must
 // apply (including Max, which wraps to a second row), the tap must not fall through to whatever is behind the menu, the menu
@@ -46,7 +47,7 @@ async function tapLevel(page: Page, level: string) {
 test("thinking levels, including Max, can be chosen by touch on phones in WebKit and Chromium", async () => {
   test.setTimeout(900_000);
   const signer = await api.newContext({ baseURL: origin });
-  const signup = await signer.post("/api/auth/sign-up/email", { headers: { origin }, data: { email: `thinking-touch-${randomUUID().slice(0, 8)}@example.test`, password: "Synthetic touch test pass! 5521" } });
+  const signup = await signUpRequest(signer, { email: `thinking-touch-${randomUUID().slice(0, 8)}@example.test`, password: "Synthetic touch test pass! 5521" }, origin);
   expect(signup.status()).toBe(200);
   const storageState = await signer.storageState();
   for (const [engine, launch] of engines) {

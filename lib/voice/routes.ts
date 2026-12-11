@@ -6,12 +6,14 @@ import { readJson } from "../http";
 import { THINKING_LEVELS, type ThinkingLevel } from "../thinking";
 import { webSearchStatus } from "../web-search";
 import { activeVoiceSessions, closeVoiceSession, openVoiceSession, voiceSession, warmInBackground } from "./session";
+import { cleanTranscript } from "./speech-text";
 import { voiceAvailability } from "./worker";
 
 /**
  * Voice mode's own endpoints: availability and the voice catalogue, opening and closing a voice session, the audio of a turn
  * as it is spoken, a hint at short pauses (early transcription) and at speech onset (start the Copilot session early).
- * The turn itself is POST /api/chats/:chatId/voice. For every account, never while acting as another user.
+ * The turn itself is POST /api/chats/:chatId/voice. Dictate uses the same session and audio, then .../dictate turns it into text
+ * for the message box (no reply). For every account, never while acting as another user.
  */
 export const VOICE_ACTING = "Voice mode isn't available while acting as another user.";
 export interface VoiceTurnChoice { chatId: string; model: string; thinking?: ThinkingLevel; web: boolean }
@@ -37,9 +39,11 @@ const diagnosticSchema = z.object({
   standalone: z.boolean(),
   device: z.enum(["iphone", "phone", "computer"]),
 }).strict();
-/** Dictate (the browser's own speech recognition, not voice chat): how each attempt ended, never what was said. */
+/** Dictate (the microphone by the message box): how each attempt ended and which engine heard it, never what was said. */
 const dictationSchema = z.object({
   outcome: z.enum(["ended", "failed"]),
+  /** This PC's speech engine, or the browser's speech service (where the engine isn't set up, or while acting). */
+  engine: z.enum(["local", "browser"]).default("browser"),
   error: word(40).nullable(),
   ms: z.number().int().min(0).max(24 * 3_600_000),
   heard: z.boolean(),
@@ -71,15 +75,16 @@ export async function handleVoiceApi(request: Request, s: string[], ctx: AccessC
   }
   if (s.length === 2 && s[1] === "dictation" && method === "POST") {
     const d = await readJson(request, dictationSchema, 2048);
-    const reason = `${d.outcome} error=${d.error ?? "-"} ms=${d.ms} heard=${d.heard ? 1 : 0} standalone=${d.standalone ? 1 : 0} device=${d.device}`;
+    const reason = `${d.outcome} error=${d.error ?? "-"} ms=${d.ms} heard=${d.heard ? 1 : 0} standalone=${d.standalone ? 1 : 0} device=${d.device} engine=${d.engine}`;
     guard.record(ctx, "voice.dictation", null, d.outcome === "ended" && d.heard ? "allowed" : "error", reason, true);
     return Response.json({ ok: true });
   }
   if (s.length === 2 && s[1] === "sessions" && method === "POST") {
+    const { purpose } = await readJson(request, z.object({ purpose: z.enum(["chat", "dictation"]).default("chat") }).strict(), 1024);
     const availability = voiceAvailability();
     if (!availability.available) throw new AppError(503, availability.reason);
     const session = openVoiceSession(userId, ctx.sessionId);
-    guard.record(ctx, "voice.start", session.id, "allowed", "opened", true);
+    guard.record(ctx, "voice.start", session.id, "allowed", purpose === "dictation" ? "opened dictation" : "opened", true);
     // The speech engine warms up while the user starts talking; a failure shows when the first turn needs it.
     warmInBackground();
     return Response.json({ sessionId: session.id });
@@ -114,6 +119,14 @@ export async function handleVoiceApi(request: Request, s: string[], ctx: AccessC
     const { turn } = await readJson(request, z.object({ turn: z.uuid() }).strict());
     vs.stopTurn(turn);
     return Response.json({ ok: true });
+  }
+  // Dictate: the turn's audio (chunks 0..seq, as for a spoken turn) becomes text for the message box. No reply, nothing saved: the
+  // audio is dropped once written out. If that fails it's kept for a retry, and closing the session (the client always does) drops it.
+  if (s.length === 4 && s[3] === "dictate" && method === "POST") {
+    const { turn, seq } = await readJson(request, z.object({ turn: z.uuid(), seq: z.number().int().min(0).max(5000) }).strict());
+    const { transcript } = await vs.transcript(turn, seq, request.signal);
+    vs.dropTurn(turn);
+    return Response.json({ text: cleanTranscript(transcript.text), language: transcript.language, audioMs: transcript.audioMs });
   }
   if (s.length === 4 && s[3] === "onset" && method === "POST") {
     const input = await readJson(request, choiceSchema);

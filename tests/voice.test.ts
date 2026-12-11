@@ -422,11 +422,14 @@ test("voice chat leaves evidence before a session exists (a blocked tap, a faile
   assert.equal((await call("POST", ["voice", "dictation"], dictation)).status, 200);
   assert.equal((await call("POST", ["voice", "dictation"], { ...dictation, heard: true, ms: 9000 })).status, 200);
   assert.equal((await call("POST", ["voice", "dictation"], { ...dictation, outcome: "failed", error: "not-allowed", ms: 40 })).status, 200);
+  assert.equal((await call("POST", ["voice", "dictation"], { ...dictation, engine: "local", heard: true, ms: 3100 })).status, 200);
   assert.deepEqual(db.prepare("SELECT outcome,reason FROM app_audit WHERE action='voice.dictation' ORDER BY rowid").all(), [
-    { outcome: "error", reason: "ended error=- ms=5200 heard=0 standalone=0 device=iphone" },
-    { outcome: "allowed", reason: "ended error=- ms=9000 heard=1 standalone=0 device=iphone" },
-    { outcome: "error", reason: "failed error=not-allowed ms=40 heard=0 standalone=0 device=iphone" },
+    { outcome: "error", reason: "ended error=- ms=5200 heard=0 standalone=0 device=iphone engine=browser" },
+    { outcome: "allowed", reason: "ended error=- ms=9000 heard=1 standalone=0 device=iphone engine=browser" },
+    { outcome: "error", reason: "failed error=not-allowed ms=40 heard=0 standalone=0 device=iphone engine=browser" },
+    { outcome: "allowed", reason: "ended error=- ms=3100 heard=1 standalone=0 device=iphone engine=local" },
   ]);
+  await assert.rejects(call("POST", ["voice", "dictation"], { ...dictation, engine: "cloud" }), /invalid|expected/i);
   // Never what was said, and nothing beyond these fields.
   await assert.rejects(call("POST", ["voice", "dictation"], { ...dictation, error: "said hello there" }), /invalid|expected|match/i);
   await assert.rejects(call("POST", ["voice", "dictation"], { ...dictation, transcript: "hello" }), /invalid|unrecognized|expected/i);
@@ -438,4 +441,48 @@ test("voice chat leaves evidence before a session exists (a blocked tap, a faile
   await assert.rejects(call("GET", ["voice", "sessions", session.id], undefined, bob), (error: { status?: number }) => error.status === 404);
   closeVoiceSession(session.id);
   await assert.rejects(call("GET", ["voice", "sessions", session.id]), (error: { status?: number }) => error.status === 404);
+});
+
+test("Dictate on this PC: the session's audio is written out for its own sign-in only, cleaned, and dropped afterwards", async () => {
+  const { access } = fixture();
+  const alice = access.resolve("alice", "alice-session");
+  const bob = access.resolve("bob", "bob-session");
+  const turns = { prepare: async () => undefined, speculate: () => undefined };
+  const heard: number[] = [];
+  setVoiceEngine({
+    transcribe: async pcm => { heard.push(pcm.length); return { text: " [Music] Many people   don't think about dinosaurs ", language: "en", audioMs: pcm.length / 32, elapsedMs: 5 }; },
+    speak: async () => ({ pcm: "", sampleRate: 24000, audioMs: 0, elapsedMs: 0 }),
+  });
+  const call = (method: string, segments: string[], body?: unknown, context = alice) => handleVoiceApi(new Request(`http://127.0.0.1/api/${segments.join("/")}`, {
+    method, headers: { "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) }), segments, context, access, turns);
+  const session = openVoiceSession("alice", "alice-session");
+  try {
+    const turn = crypto.randomUUID();
+    session.addAudio(turn, 0, Buffer.alloc(6400));
+    session.addAudio(turn, 1, Buffer.alloc(3200));
+    // Someone else's session is "not found", even with its ID.
+    await assert.rejects(call("POST", ["voice", "sessions", session.id, "dictate"], { turn, seq: 1 }, bob), (error: { status?: number }) => error.status === 404);
+    await assert.rejects(call("POST", ["voice", "sessions", session.id, "dictate"], { turn, seq: 1, model: "x" }), /invalid|unrecognized|expected/i);
+    const response = await call("POST", ["voice", "sessions", session.id, "dictate"], { turn, seq: 1 });
+    assert.deepEqual(await response.json(), { text: "Many people don't think about dinosaurs", language: "en", audioMs: 300 });
+    assert.deepEqual(heard, [9600]);
+    // The audio is gone once written out: asking again finds no audio.
+    await assert.rejects(session.transcript(turn, 1, AbortSignal.timeout(50)), /abort|timed? ?out|didn't arrive/i);
+    // When writing out fails, the audio stays for the retry, which then succeeds.
+    let failOnce = true;
+    setVoiceEngine({
+      transcribe: async pcm => {
+        if (failOnce) { failOnce = false; throw Object.assign(new Error("The local speech engine stopped."), { status: 503 }); }
+        return { text: `again ${pcm.length}`, language: "en", audioMs: 0, elapsedMs: 1 };
+      },
+      speak: async () => ({ pcm: "", sampleRate: 24000, audioMs: 0, elapsedMs: 0 }),
+    });
+    const retried = crypto.randomUUID();
+    session.addAudio(retried, 0, Buffer.alloc(3200));
+    await assert.rejects(call("POST", ["voice", "sessions", session.id, "dictate"], { turn: retried, seq: 0 }), /engine stopped/);
+    assert.equal((await (await call("POST", ["voice", "sessions", session.id, "dictate"], { turn: retried, seq: 0 })).json()).text, "again 3200");
+    // Opening a session for dictation: only the known purposes.
+    await assert.rejects(call("POST", ["voice", "sessions"], { purpose: "recording" }), /invalid|expected/i);
+    await assert.rejects(call("POST", ["voice", "sessions"], { purpose: "dictation", extra: 1 }), /invalid|unrecognized|expected/i);
+  } finally { closeVoiceSession(session.id); setVoiceEngine(null); }
 });

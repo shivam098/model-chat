@@ -45,7 +45,7 @@ test.afterAll(async () => { await browser?.close(); });
  * The app at phone size with the page's visibility under the test's control (`__setHidden`) and every microphone stream kept
  * (`__streams`). `session` answers the voice-session requests; by default a new session, and "still open" for the return check.
  */
-async function open(userAgent: string, options: { session?: (route: Route) => unknown; models?: unknown[]; init?: () => void } = {}) {
+async function open(userAgent: string, options: { session?: (route: Route) => unknown; models?: unknown[]; init?: () => void; voice?: boolean } = {}) {
   const context = await browser.newContext({ baseURL: "http://127.0.0.1:3211", storageState: storage, permissions: ["microphone"], ...phone(userAgent) });
   await context.addInitScript(() => {
     let hidden = false;
@@ -69,7 +69,8 @@ async function open(userAgent: string, options: { session?: (route: Route) => un
   });
   const calls: string[] = [];
   await page.route("**/api/voice", route => route.request().method() === "GET"
-    ? route.fulfill({ json: { available: true, reason: null, voices: [{ id: "female-1", name: "Test voice", languages: ["en"], gender: "female" }], defaultVoice: "female-1", webSearch: false } })
+    ? route.fulfill({ json: options.voice === false ? { available: false, reason: "Not set up here.", voices: [], defaultVoice: null, webSearch: false }
+      : { available: true, reason: null, voices: [{ id: "female-1", name: "Test voice", languages: ["en"], gender: "female" }], defaultVoice: "female-1", webSearch: false } })
     : route.continue());
   await page.route("**/api/models**", route => route.fulfill({ json: { models: options.models ?? [{ id: "test-model", name: "Test model", vision: true, multiplier: 1 }] } }));
   await page.route("**/api/chats/*/voice", route => route.fulfill({ status: 503, json: { error: "Not in this test." } }));
@@ -220,8 +221,9 @@ test("a tap on Voice chat that can't start it says why and is recorded", async (
   await page.context().close();
 });
 
-test("Dictate that stops without hearing anything says so and points to Voice chat", async () => {
+test("the browser's Dictate (no speech engine on this PC) that stops without hearing anything says so", async () => {
   const { page, dictation } = await open(IPHONE, {
+    voice: false,
     init: () => {
       // Safari's speech recognition ending at once without a result, as it can on an iPhone.
       class Quiet { lang = ""; interimResults = false; continuous = false; onresult = null; onerror = null; onend: (() => void) | null = null;
@@ -235,10 +237,11 @@ test("Dictate that stops without hearing anything says so and points to Voice ch
   await page.getByRole("button", { name: "I understand" }).click();
   await dictate.click();
   await expect(page.locator(".notice")).toContainText("Dictation stopped without hearing anything");
-  await expect(page.locator(".notice")).toContainText("use Voice chat: the waveform button beside Send");
+  // Voice chat isn't available here either, so there's no pointer to it.
+  await expect(page.locator(".notice")).not.toContainText("Voice chat");
   await shot(page, "07-iphone-dictation-heard-nothing");
   await expect.poll(() => dictation.length).toBe(1);
-  expect(dictation[0]).toMatchObject({ outcome: "ended", heard: false, error: null });
+  expect(dictation[0]).toMatchObject({ outcome: "ended", engine: "browser", heard: false, error: null });
   await page.context().close();
 });
 

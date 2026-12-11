@@ -450,16 +450,22 @@ export interface VoiceFailure {
   timeout?: boolean;
 }
 /**
- * The reason voice mode can't start or carry on, in plain words with what to do next, and what its button does: try again, or sign in
- * again (an expired sign-in can't be fixed by trying again).
+ * The reason voice mode (or Dictate, `kind` "dictation") can't start or carry on, in plain words with what to do next, and what its
+ * button does: try again, or sign in again (an expired sign-in can't be fixed by trying again).
  */
-export function voiceFailure(failure: VoiceFailure, device: VoiceDevice): { text: string; action: "retry" | "signin" } {
+export function voiceFailure(failure: VoiceFailure, device: VoiceDevice, kind: "voice" | "dictation" = "voice"): { text: string; action: "retry" | "signin" } {
   const { status, name } = failure;
   const here = device === "computer" ? "in this browser" : "on this phone";
-  if (status === 401) return { text: `Your sign-in ${here} has expired. Sign in again, then open voice chat.`, action: "signin" };
-  if (status === 404) return { text: "This voice chat ended on Model Chat's side (it was idle, or the server restarted). Tap Try again to start a new one.", action: "retry" };
+  const dictation = kind === "dictation";
+  const again = dictation ? "tap the microphone again" : "tap Try again";
+  if (status === 401) return { text: `Your sign-in ${here} has expired. Sign in again, then ${dictation ? "dictate again" : "open voice chat"}.`, action: "signin" };
+  if (status === 404) {
+    return { text: dictation ? "Dictation's session ended on Model Chat's side (the server may have restarted). Tap the microphone to dictate again."
+      : "This voice chat ended on Model Chat's side (it was idle, or the server restarted). Tap Try again to start a new one.", action: "retry" };
+  }
+  if (status === 413 && dictation) return { text: `One dictation can be at most ${DICTATION_MAX_MS / 1000} seconds. Tap the microphone to carry on in another one.`, action: "retry" };
   if (status === 429) return { text: "Model Chat is busy with too many requests right now. Try again in a minute.", action: "retry" };
-  if (failure.timeout) return { text: "Model Chat didn't answer within 20 seconds. Check your connection, then tap Try again.", action: "retry" };
+  if (failure.timeout) return { text: `Model Chat didn't answer within 20 seconds. Check your connection, then ${again}.`, action: "retry" };
   // The tunnel's own errors (Cloudflare 502, 504, 520–530) mean Model Chat itself didn't answer, whatever page came back.
   const tunnel = status === 502 || status === 504 || (status !== undefined && status >= 520 && status <= 530);
   if (failure.network || tunnel || (status !== undefined && status >= 500 && !failure.message)) {
@@ -470,11 +476,35 @@ export function voiceFailure(failure: VoiceFailure, device: VoiceDevice): { text
     const how = device === "iphone" ? "On iPhone: Settings › Apps › Safari (or Chrome) › Microphone, or in Safari tap aA › Website Settings › Microphone."
       : device === "android" ? "In Chrome: tap the icon left of the address bar › Permissions › Microphone."
       : "Click the icon at the left of the address bar and allow the microphone.";
-    return { text: `The microphone is blocked for Model Chat. ${how} Then tap Try again.`, action: "retry" };
+    return { text: `The microphone is blocked for Model Chat. ${how} Then ${again}.`, action: "retry" };
   }
-  if (name === "NotFoundError" || name === "OverconstrainedError" || name === "DevicesNotFoundError") return { text: "No microphone was found. Connect one, then tap Try again.", action: "retry" };
-  if (name === "NotReadableError" || name === "TrackStartError" || name === "AbortError") return { text: "The microphone is in use by another app (a call or a recorder). Close it, then tap Try again.", action: "retry" };
-  return { text: `Voice chat stopped${failure.message ? `: ${failure.message}` : name ? ` (${name})` : ""}. Tap Try again.`, action: "retry" };
+  if (name === "NotFoundError" || name === "OverconstrainedError" || name === "DevicesNotFoundError") return { text: `No microphone was found. Connect one, then ${again}.`, action: "retry" };
+  if (name === "NotReadableError" || name === "TrackStartError" || name === "AbortError") return { text: `The microphone is in use by another app (a call or a recorder). Close it, then ${again}.`, action: "retry" };
+  const what = dictation ? "Dictation" : "Voice chat";
+  return { text: `${what} stopped${failure.message ? `: ${failure.message}` : name ? ` (${name})` : ""}. ${again[0].toUpperCase()}${again.slice(1)}.`, action: "retry" };
+}
+/** Dictate with this PC's speech engine: at most this long (the host keeps at most 2 minutes of one turn's audio). */
+export const DICTATION_MAX_MS = 115_000;
+/** It stops by itself after this much silence following speech. */
+export const DICTATION_SILENCE_MS = 1500;
+/** No speech at all this long after it started: it stops without transcribing (Whisper can invent words from silence). */
+export const DICTATION_QUIET_MS = 8000;
+/**
+ * Puts dictated words into the message at the cursor (replacing a selection), with a space either side where needed, and within
+ * `max` characters. Returns the new text, where the cursor goes, and whether the words were cut to fit.
+ */
+export function insertDictation(draft: string, start: number, end: number, text: string, max = Number.POSITIVE_INFINITY) {
+  const from = Math.max(0, Math.min(start, draft.length));
+  const to = Math.max(from, Math.min(end, draft.length));
+  const before = draft.slice(0, from);
+  const after = draft.slice(to);
+  const words = text.replace(/\s+/g, " ").trim();
+  if (!words) return { draft, caret: to, cut: false };
+  let insert = `${before && !/\s$/.test(before) ? " " : ""}${words}${after && !/^[\s.,!?;:)\]}\u0964]/.test(after) ? " " : ""}`;
+  const room = max - before.length - after.length;
+  const cut = insert.length > room;
+  if (cut) insert = insert.slice(0, Math.max(0, room));
+  return { draft: before + insert + after, caret: before.length + insert.length, cut };
 }
 /**
  * Why the Voice chat button can't start voice chat right now, if it can't; `step` names it for the diagnostic. While the model list

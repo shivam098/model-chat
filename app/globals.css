@@ -250,6 +250,14 @@ kbd{display:inline-block;padding:0 4px;border:1px solid var(--line-strong);borde
 .composer textarea:focus-visible{outline:none}
 .composer textarea::placeholder{color:var(--text-3)}
 .interim{padding:8px 4px;font-size:13px;color:var(--text-2)}
+/* Dictate on this PC: the level meter follows the microphone (--level 0..1, set without re-rendering). */
+.dictation-bar{display:flex;align-items:center;gap:10px;padding:6px 0 0 4px;font-size:13px;color:var(--text-2)}
+.dictation-level{flex:none;width:44px;height:6px;border-radius:3px;background:var(--raised);overflow:hidden}
+.dictation-level>span{display:block;height:100%;width:calc(var(--level,0) * 100%);min-width:3px;border-radius:3px;background:var(--accent-fill);transition:width 80ms linear}
+.dictation-text{flex:1;min-width:0}
+.dictation-time{flex:none;font-variant-numeric:tabular-nums;color:var(--text-3)}
+.dictation-bar .text-button{height:28px;padding:0 10px;color:var(--text);font-weight:500}
+.dictation-bar .icon-button{width:28px;height:28px}
 .composer-tools{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:8px -4px 0 -8px}
 .tool-group,.send-group{display:flex;align-items:center;gap:4px}
 .tool-group{flex-wrap:wrap;min-width:0}

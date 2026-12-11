@@ -1,6 +1,7 @@
 import { test, expect, webkit, type BrowserContext, type Page } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 import { selectModel } from "./helpers";
+import { signUp } from "./accounts";
 
 /**
  * A reply keeps running on the host when the phone's browser goes away, and the page that comes back shows it finished, once; Stop
@@ -48,12 +49,7 @@ test("a reply finishes on the host while the phone is away, shows once when it c
   const watch = (target: Page) => target.on("pageerror", error => errors.push(error.message));
   watch(page);
   try {
-    await page.goto("/");
-    await page.getByRole("button", { name: "Create an account", exact: true }).click();
-    await page.getByLabel("Email", { exact: true }).fill(`background-${randomUUID()}@example.test`);
-    await page.getByLabel("Password", { exact: true }).fill("Synthetic background pass! 7719");
-    await page.getByRole("button", { name: "Create account", exact: true }).click();
-    await expect(page.getByRole("heading", { name: "Start with a question or a file" })).toBeVisible({ timeout: 30_000 });
+    await signUp(page, `background-${randomUUID()}@example.test`, "Synthetic background pass! 7719");
     await selectModel(page, MODEL, "low");
 
     // 1. The page goes to the background mid-reply and comes back: the chat follows the reply to its end, once, with no error.
