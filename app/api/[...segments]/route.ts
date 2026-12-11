@@ -5,7 +5,7 @@ import { authFor } from "@/lib/auth";
 import { getStore } from "@/lib/store";
 import { AccessService, type AccessContext } from "@/lib/access";
 import { AppError, errorResponse } from "@/lib/errors";
-import { assertLocalRequest, readBytes, readJson, requireAccess } from "@/lib/http";
+import { assertLocalRequest, readBytes, readJson, requireAccess, routePattern } from "@/lib/http";
 import { LIMITS, MESSAGE_BODY_BYTES } from "@/lib/contracts";
 import { validateFileName } from "@/lib/files";
 import { imageAccess, listModels, modelLevels, prepareSession, replyReasoningEffort, runCopilotReply, type PreparedSession, type ReplyInput, type ReplyRunner } from "@/lib/copilot";
@@ -80,9 +80,11 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
   let access: AccessContext | null = null;
   let security: AccessService | undefined;
   let category = "request";
+  let route: string[] = [];
   try {
     assertLocalRequest(request);
     const { segments: s } = await routeContext.params;
+    route = s;
     const method = request.method;
     category = s[0] === "admin" ? "admin.request" : s[0] === "auth" ? "account.request" : "workspace.request";
     if (s.length === 1 && s[0] === "health" && method === "GET") return Response.json({ ok: true });
@@ -727,7 +729,9 @@ async function handle(request: Request, routeContext: RouteContext): Promise<Res
     throw new AppError(404, "Endpoint not found.");
   } catch (error) {
     if (security) {
-      try { security.record(access, category, null, "denied", error instanceof AppError ? `http_${error.status}` : "invalid_request", category !== "workspace.request"); }
+      // The method and route (no IDs) say what was refused, also for callers that aren't signed in.
+      const reason = `${error instanceof AppError ? `http_${error.status}` : "invalid_request"} ${routePattern(request.method, route)}`;
+      try { security.record(access, category, null, "denied", reason, category !== "workspace.request"); }
       catch (auditError) { return errorResponse(auditError); }
     }
     if (error instanceof z.ZodError) return errorResponse(new AppError(400, "Invalid request parameters."));

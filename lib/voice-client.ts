@@ -421,6 +421,89 @@ export function fitWithin(width: number, height: number, max = FRAME_MAX_SIDE) {
 export function isPhoneLike(userAgent: string, platform: string, touchPoints: number) {
   return /Android|iPhone|iPad|iPod|Mobile/i.test(userAgent) || (platform === "MacIntel" && touchPoints > 1);
 }
+/** iPhones and iPads (Safari, and Chrome and Edge, which use Safari's engine there), including iPads that report a Mac. */
+export function isAppleMobile(userAgent: string, platform: string, touchPoints: number) {
+  return /iPhone|iPad|iPod/i.test(userAgent) || (platform === "MacIntel" && touchPoints > 1);
+}
+export type VoiceDevice = "iphone" | "android" | "computer";
+export function voiceDevice(userAgent: string, platform: string, touchPoints: number): VoiceDevice {
+  if (isAppleMobile(userAgent, platform, touchPoints)) return "iphone";
+  return isPhoneLike(userAgent, platform, touchPoints) ? "android" : "computer";
+}
+/**
+ * What voice mode does while the page isn't on screen. Every iPhone browser mutes the microphone then (WebKit stops page capture in
+ * the background; only native apps may record there), so voice mode pauses and picks up again on return. Other browsers keep
+ * delivering microphone audio to a page in the background, so voice mode carries on listening, answering and speaking.
+ */
+export function hiddenPolicy(device: VoiceDevice): "pause" | "continue" {
+  return device === "iphone" ? "pause" : "continue";
+}
+export interface VoiceFailure {
+  /** The HTTP status of a failed request to Model Chat. */
+  status?: number;
+  /** A DOMException's name (microphone, sound) or the error's class. */
+  name?: string;
+  /** Model Chat's own message for the failure, when it sent one. */
+  message?: string;
+  /** No answer at all: the network or the tunnel. */
+  network?: boolean;
+  timeout?: boolean;
+}
+/**
+ * The reason voice mode can't start or carry on, in plain words with what to do next, and what its button does: try again, or sign in
+ * again (an expired sign-in can't be fixed by trying again).
+ */
+export function voiceFailure(failure: VoiceFailure, device: VoiceDevice): { text: string; action: "retry" | "signin" } {
+  const { status, name } = failure;
+  const here = device === "computer" ? "in this browser" : "on this phone";
+  if (status === 401) return { text: `Your sign-in ${here} has expired. Sign in again, then open voice chat.`, action: "signin" };
+  if (status === 404) return { text: "This voice chat ended on Model Chat's side (it was idle, or the server restarted). Tap Try again to start a new one.", action: "retry" };
+  if (status === 429) return { text: "Model Chat is busy with too many requests right now. Try again in a minute.", action: "retry" };
+  if (failure.timeout) return { text: "Model Chat didn't answer within 20 seconds. Check your connection, then tap Try again.", action: "retry" };
+  // The tunnel's own errors (Cloudflare 502, 504, 520–530) mean Model Chat itself didn't answer, whatever page came back.
+  const tunnel = status === 502 || status === 504 || (status !== undefined && status >= 520 && status <= 530);
+  if (failure.network || tunnel || (status !== undefined && status >= 500 && !failure.message)) {
+    return { text: "Model Chat's server isn't answering: it may be restarting, or its link may have changed. Try again in a minute; if it keeps happening, open Model Chat again from its link.", action: "retry" };
+  }
+  if (status !== undefined && failure.message) return { text: failure.message, action: "retry" };
+  if (name === "NotAllowedError" || name === "SecurityError" || name === "PermissionDeniedError") {
+    const how = device === "iphone" ? "On iPhone: Settings › Apps › Safari (or Chrome) › Microphone, or in Safari tap aA › Website Settings › Microphone."
+      : device === "android" ? "In Chrome: tap the icon left of the address bar › Permissions › Microphone."
+      : "Click the icon at the left of the address bar and allow the microphone.";
+    return { text: `The microphone is blocked for Model Chat. ${how} Then tap Try again.`, action: "retry" };
+  }
+  if (name === "NotFoundError" || name === "OverconstrainedError" || name === "DevicesNotFoundError") return { text: "No microphone was found. Connect one, then tap Try again.", action: "retry" };
+  if (name === "NotReadableError" || name === "TrackStartError" || name === "AbortError") return { text: "The microphone is in use by another app (a call or a recorder). Close it, then tap Try again.", action: "retry" };
+  return { text: `Voice chat stopped${failure.message ? `: ${failure.message}` : name ? ` (${name})` : ""}. Tap Try again.`, action: "retry" };
+}
+/**
+ * Why the Voice chat button can't start voice chat right now, if it can't; `step` names it for the diagnostic. While the model list
+ * is still loading it can: voice chat opens and the list is ready long before the first answer.
+ */
+export function voiceBlocked(state: { loading: boolean; replyRunning: boolean; modelsLoading: boolean; models: number; modelAvailable: boolean }) {
+  if (state.loading) return { step: "loading" as const, text: "Voice chat can start once this chat has finished loading. Tap it again in a moment." };
+  if (state.replyRunning) return { step: "reply" as const, text: "A reply is still being written. Wait for it to finish, or stop it, then tap Voice chat." };
+  if (state.modelsLoading) return null;
+  if (!state.models) return { step: "models" as const, text: "Model Chat can't reach your Copilot models right now, so voice chat couldn't answer. Check Account & connection, then tap Voice chat again." };
+  if (!state.modelAvailable) return { step: "model" as const, text: "This chat's model isn't available any more. Choose another model, then tap Voice chat." };
+  return null;
+}
+/**
+ * The page went to the background during a reply: the answer that carries on and is saved on the host, or "lost" when the host
+ * hadn't started it yet (that turn is dropped).
+ */
+export type VoiceAway = { chatId: string; messageId: string } | "lost";
+/** What voice chat shows on return about that reply, from the chat's latest saved answer. */
+export function awayCaption(away: VoiceAway | null, last: { id: string; text: string; status: string } | null | undefined) {
+  if (!away) return "";
+  if (away === "lost") return "Your last question may not have been answered: Model Chat went to the background before the answer started. Check the chat, or ask again.";
+  if (last?.id !== away.messageId) return "Still answering in the chat\u2026";
+  if (last.status === "streaming") return `Still answering in the chat\u2026${last.text ? ` ${captionTail(last.text, 280)}` : ""}`;
+  if (last.text) return `Answered while Model Chat was in the background: ${captionTail(last.text, 600)}`;
+  return "The answer stopped while Model Chat was in the background. What was saved is in the chat.";
+}
+/** The tip added when Dictate (the microphone by the attach button) stops or fails, since it's easily mistaken for voice chat. */
+export const VOICE_CHAT_HINT = "For a spoken conversation, use Voice chat: the waveform button beside Send.";
 /** The end of the reply spoken so far, cut at a word, for the live caption. */
 export function captionTail(text: string, max = 280) {
   const clean = text.replace(/\s+/g, " ").trim();

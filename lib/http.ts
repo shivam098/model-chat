@@ -49,6 +49,17 @@ export async function readBytes(request: Request, maximum: number) {
   }
   return Buffer.concat(chunks);
 }
+/**
+ * A request's method and route for the audit, without IDs or free text: UUIDs become `:id`, numbers `:n`, and anything that isn't
+ * a plain lowercase word `*` (so an unauthenticated caller can't write arbitrary text into the audit). For example
+ * "POST /api/voice/sessions/:id/audio".
+ */
+export function routePattern(method: string, segments: readonly string[]) {
+  const parts = segments.slice(0, 8).map(part => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(part) ? ":id"
+    : /^\d{1,12}$/.test(part) ? ":n" : /^[a-z][a-z0-9-]{0,39}$/.test(part) ? part : "*");
+  const verb = /^[A-Z]{3,7}$/.test(method) ? method : "OTHER";
+  return `${verb} /api/${parts.join("/")}${segments.length > 8 ? "/…" : ""}`;
+}
 export async function readJson<T>(request: Request, schema: z.ZodType<T>, maximum = 64 * 1024): Promise<T> {
   const bytes = await readBytes(request, maximum);
   let value: unknown;

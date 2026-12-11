@@ -400,3 +400,42 @@ test("opening voice mode reports where it got to: names and numbers only, never 
   await assert.rejects(post(failed, { ...ctx, delegationId: "acting-1" }));
   assert.equal(rows().length, 2);
 });
+
+test("voice chat leaves evidence before a session exists (a blocked tap, a failed open, how Dictate ended), and a page coming back can check its session", async () => {
+  const { db, access } = fixture();
+  const ctx = access.resolve("alice", "alice-session");
+  const bob = access.resolve("bob", "bob-session");
+  const turns = { prepare: async () => undefined, speculate: () => undefined };
+  const call = (method: string, segments: string[], body?: unknown, context = ctx) => handleVoiceApi(new Request(`http://127.0.0.1/api/${segments.join("/")}`, {
+    method, headers: { "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) }), segments, context, access, turns);
+  const base = { error: null, ms: 0, sampleRate: null, audioState: null, capture: null, fallback: null, frames: 0, standalone: true, device: "iphone" };
+  assert.equal((await call("POST", ["voice", "diagnostic"], { ...base, outcome: "blocked", step: "loading" })).status, 200);
+  assert.equal((await call("POST", ["voice", "diagnostic"], { ...base, outcome: "failed", step: "open", error: "InvalidStateError", audioState: "closed" })).status, 200);
+  assert.equal((await call("POST", ["voice", "diagnostic"], { ...base, outcome: "failed", step: "session", error: "http_503", ms: 20004, standalone: false, device: "phone" })).status, 200);
+  assert.deepEqual(db.prepare("SELECT outcome,reason FROM app_audit WHERE action='voice.connect' ORDER BY rowid").all(), [
+    { outcome: "denied", reason: "blocked step=loading error=- ms=0 rate=- audio=- capture=- fallback=- frames=0 standalone=1 device=iphone" },
+    { outcome: "error", reason: "failed step=open error=InvalidStateError ms=0 rate=- audio=closed capture=- fallback=- frames=0 standalone=1 device=iphone" },
+    { outcome: "error", reason: "failed step=session error=http_503 ms=20004 rate=- audio=- capture=- fallback=- frames=0 standalone=0 device=phone" },
+  ]);
+
+  const dictation = { outcome: "ended", error: null, ms: 5200, heard: false, standalone: false, device: "iphone" };
+  assert.equal((await call("POST", ["voice", "dictation"], dictation)).status, 200);
+  assert.equal((await call("POST", ["voice", "dictation"], { ...dictation, heard: true, ms: 9000 })).status, 200);
+  assert.equal((await call("POST", ["voice", "dictation"], { ...dictation, outcome: "failed", error: "not-allowed", ms: 40 })).status, 200);
+  assert.deepEqual(db.prepare("SELECT outcome,reason FROM app_audit WHERE action='voice.dictation' ORDER BY rowid").all(), [
+    { outcome: "error", reason: "ended error=- ms=5200 heard=0 standalone=0 device=iphone" },
+    { outcome: "allowed", reason: "ended error=- ms=9000 heard=1 standalone=0 device=iphone" },
+    { outcome: "error", reason: "failed error=not-allowed ms=40 heard=0 standalone=0 device=iphone" },
+  ]);
+  // Never what was said, and nothing beyond these fields.
+  await assert.rejects(call("POST", ["voice", "dictation"], { ...dictation, error: "said hello there" }), /invalid|expected|match/i);
+  await assert.rejects(call("POST", ["voice", "dictation"], { ...dictation, transcript: "hello" }), /invalid|unrecognized|expected/i);
+  await assert.rejects(call("POST", ["voice", "dictation"], dictation, { ...ctx, delegationId: "acting-1" }));
+
+  // Coming back: the session is still open for its own sign-in, not for anyone else's, and 404 once it has ended.
+  const session = openVoiceSession("alice", "alice-session");
+  assert.deepEqual(await (await call("GET", ["voice", "sessions", session.id])).json(), { ok: true });
+  await assert.rejects(call("GET", ["voice", "sessions", session.id], undefined, bob), (error: { status?: number }) => error.status === 404);
+  closeVoiceSession(session.id);
+  await assert.rejects(call("GET", ["voice", "sessions", session.id]), (error: { status?: number }) => error.status === 404);
+});

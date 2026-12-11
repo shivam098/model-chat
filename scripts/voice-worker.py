@@ -542,6 +542,12 @@ def serve(worker, out):
             if request.get("op") == "ping":
                 respond(out, {"id": request_id, "ok": True})
                 continue
+            # Keeps the model in memory: the same small run as at start-up. Windows pages out a worker idle for hours, and the next
+            # spoken turn then waits seconds for it (measured 2026-12-11: transcription 2.9 s instead of 0.8 s).
+            if request.get("op") == "warm":
+                worker.warm_up()
+                respond(out, {"id": request_id, "ok": True, "elapsedMs": round((time.perf_counter() - started) * 1000)})
+                continue
             result = worker.handle(request)
             respond(out, {"id": request_id, "ok": True, **result, "elapsedMs": round((time.perf_counter() - started) * 1000)})
         except VoiceError as error:

@@ -8,7 +8,7 @@ import { buildPrompt } from "../lib/context";
 import { createChatStream, followReply, stopReply } from "../lib/stream";
 import { modelPromptTokens, replyReasoningEffort, safeSessionConfig } from "../lib/copilot";
 import type { ModelInfo } from "@github/copilot-sdk";
-import { assertLocalRequest, readBytes } from "../lib/http";
+import { assertLocalRequest, readBytes, routePattern } from "../lib/http";
 import { runtimeEnvironment } from "../lib/runtime-env.mjs";
 import { dictationConstructor, voiceError } from "../lib/voice";
 import { LIMITS } from "../lib/contracts";
@@ -216,4 +216,15 @@ test("voice feature detection and permission errors leave a text fallback", () =
   assert.match(voiceError("not-allowed"), /keep typing/);
   assert.match(voiceError("audio-capture"), /Text chat/);
   assert.match(voiceError("network"), /Text chat/);
+});
+
+test("a refused request is audited with its method and route, never an ID, file name or other free text", () => {
+  assert.equal(routePattern("POST", ["voice", "sessions", "3f2a6c1e-8b4d-4c2a-9f1e-0a1b2c3d4e5f", "audio"]), "POST /api/voice/sessions/:id/audio");
+  assert.equal(routePattern("POST", ["voice", "diagnostic"]), "POST /api/voice/diagnostic");
+  assert.equal(routePattern("GET", ["account"]), "GET /api/account");
+  assert.equal(routePattern("GET", ["research", "42"]), "GET /api/research/:n");
+  assert.equal(routePattern("GET", ["files", "My Notes.pdf"]), "GET /api/files/*");
+  assert.equal(routePattern("GET", ["files", "Secret_Plan"]), "GET /api/files/*");
+  assert.equal(routePattern("delete me", ["chats"]), "OTHER /api/chats");
+  assert.equal(routePattern("GET", ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]), "GET /api/a/b/c/d/e/f/g/h/\u2026");
 });

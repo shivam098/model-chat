@@ -6,8 +6,8 @@ import type { Model, VoiceStatus, VoiceStreamEvent } from "@/lib/contracts";
 import {
   CHUNK_SAMPLES, FRAME_QUALITY, LineSplitter, MAX_CHUNK_SAMPLES, PAUSE_PRESETS, PRE_ROLL_MS, PcmQueue, RecentAudio, Resampler, VOICE_PREFERENCES_KEY,
   VOICE_SAMPLE_RATE, VOICE_SPEED, VoiceActivityDetector, localStamp, answerDelaySeconds, backoffMs, captionTail, chooseVoice, fitWithin, floatToPcm16,
-  isPhoneLike, levelDb, orbLevel, pcm16Base64ToFloat32, pcm16ToBytes, readPreferences, type PausePreset, type VadEvent, type VoicePreferences,
-  type VoiceTurnMetrics,
+  awayCaption, hiddenPolicy, isPhoneLike, levelDb, orbLevel, pcm16Base64ToFloat32, pcm16ToBytes, readPreferences, voiceDevice, voiceFailure, type PausePreset, type VadEvent,
+  type VoiceAway, type VoiceDevice, type VoicePreferences, type VoiceTurnMetrics,
 } from "@/lib/voice-client";
 
 type Api = <T>(url: string, init?: RequestInit) => Promise<T>;
@@ -30,6 +30,42 @@ export interface VoiceModeProps {
   onClose: () => void;
   /** Sign-in and workspace problems, which the chat app handles. */
   onError: (error: unknown) => void;
+  /** The open chat's latest answer: a reply that went on while the page was in the background is shown from here on return. */
+  lastAnswer?: { id: string; chatId: string; text: string; status: string } | null;
+}
+/** What the problem block offers: Try again, Sign in again (an expired sign-in), or only closing voice chat. */
+export interface VoiceProblem { text: string; action: "retry" | "signin" | "none" }
+type DiagnosticStep = "open" | "session" | "permission" | "wake" | "tap" | "capture" | "sound" | "models" | "model" | "reply" | "loading";
+const clean = (text: string | null | undefined, max: number) => (text ?? "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, max) || null;
+function standaloneApp() {
+  return Boolean(window.matchMedia?.("(display-mode: standalone)").matches || (navigator as Navigator & { standalone?: boolean }).standalone);
+}
+function thisDevice(): VoiceDevice { return voiceDevice(navigator.userAgent, navigator.platform, navigator.maxTouchPoints); }
+const AUDIT_DEVICE = { iphone: "iphone", android: "phone", computer: "computer" } as const;
+/** An error's name for the audit: the HTTP status for a request Model Chat refused, otherwise the browser's own name. */
+export function failureName(error: unknown) {
+  const status = (error as { status?: number } | null)?.status;
+  return typeof status === "number" ? `http_${status}` : (error as { name?: string } | null)?.name || "Error";
+}
+/**
+ * Records in the host's audit (voice.connect) where starting voice chat got to: the step, the error's name, how long it took and how
+ * this browser plays and captures sound. Never audio or content. Sent even before a voice session exists (a tap the app couldn't act
+ * on is "blocked"); when the sign-in itself has expired the host refuses it, and the voice view still says what's wrong.
+ */
+export function voiceDiagnostic(api: Api, d: { outcome: "connected" | "failed" | "abandoned" | "blocked"; step: DiagnosticStep; error?: string | null; ms?: number;
+  sampleRate?: number | null; audioState?: string | null; capture?: Capture["kind"] | null; fallback?: string | null; frames?: number }) {
+  const body = {
+    outcome: d.outcome, step: d.step, error: clean(d.error, 40), ms: Math.min(Math.max(0, Math.round(d.ms ?? 0)), 24 * 3_600_000),
+    sampleRate: d.sampleRate ? Math.round(d.sampleRate) : null, audioState: clean(d.audioState, 20), capture: d.capture ?? null, fallback: clean(d.fallback, 40),
+    frames: Math.min(d.frames ?? 0, 1_000_000), standalone: standaloneApp(), device: AUDIT_DEVICE[thisDevice()],
+  };
+  // keepalive only when voice chat is closing (the page may be going too): an ordinary request otherwise, the same as every other one.
+  return api("/api/voice/diagnostic", { method: "POST", body: JSON.stringify(body), keepalive: d.outcome === "abandoned" }).then(() => undefined, () => undefined);
+}
+/** How a Dictate attempt (the browser's own speech recognition) ended, for the audit (voice.dictation); never what was said. */
+export function dictationDiagnostic(api: Api, d: { outcome: "ended" | "failed"; error?: string | null; ms: number; heard: boolean }) {
+  const body = { outcome: d.outcome, error: clean(d.error, 40), ms: Math.min(Math.max(0, Math.round(d.ms)), 24 * 3_600_000), heard: d.heard, standalone: standaloneApp(), device: AUDIT_DEVICE[thisDevice()] };
+  return api("/api/voice/dictation", { method: "POST", body: JSON.stringify(body) }).then(() => undefined, () => undefined);
 }
 
 /** Turns spoken while voice mode is open, for latency tests: `window.__modelChatVoice`. */
@@ -48,8 +84,12 @@ function record(turn: VoiceTurnMetrics) {
  * Call synchronously inside the tap that opens voice mode: iPhones (and some desktop browsers) only let a page play sound from
  * an AudioContext started by a tap, so it is created and resumed here, with a one-sample silent buffer to unlock it.
  */
+let unlockError: string | null = null;
+/** Why the last unlockVoiceAudio returned null, for the diagnostic. */
+export function voiceUnlockError() { return unlockError; }
 export function unlockVoiceAudio(): AudioContext | null {
   const Context = window.AudioContext ?? (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  unlockError = Context ? null : "NoAudioContext";
   if (!Context) return null;
   try {
     const context = new Context({ latencyHint: "interactive" });
@@ -59,7 +99,7 @@ export function unlockVoiceAudio(): AudioContext | null {
     silence.connect(context.destination);
     silence.start(0);
     return context;
-  } catch { return null; }
+  } catch (error) { unlockError = (error as { name?: string } | null)?.name || "Error"; return null; }
 }
 
 /** The microphone tap: an AudioWorklet (or, where that's missing, a ScriptProcessor), one per AudioContext. */
@@ -121,6 +161,8 @@ type Step = keyof typeof STEPS;
 const SOUND_MS = 2500;
 /** Still no sound after this long (even after asking for a tap): stop, say so, and offer Try again. */
 const GIVE_UP_MS = 20000;
+/** Starting a voice session normally takes well under a second; past this the server or the link isn't answering. */
+const SESSION_MS = 20000;
 
 class Problem extends Error {
   constructor(message: string, readonly retry = true) { super(message); }
@@ -136,9 +178,15 @@ const errorName = (error: unknown) => (error as { name?: string } | null)?.name 
 const isAbort = (error: unknown) => errorName(error) === "AbortError";
 const statusOf = (error: unknown) => (error as { status?: number } | null)?.status;
 const errorText = (error: unknown) => error instanceof Error ? error.message : "Something went wrong.";
+function withTimeout<T>(promise: Promise<T>, ms: number) {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new DOMException("Model Chat didn't answer in time.", "TimeoutError")), ms);
+    promise.then(value => { clearTimeout(timer); resolve(value); }, error => { clearTimeout(timer); reject(error); });
+  });
+}
 function retryable(error: unknown) {
   // Network failures, and proxy error pages that aren't JSON (the tunnel's 502s), are worth another try.
-  if (error instanceof TypeError || error instanceof SyntaxError) return true;
+  if (error instanceof TypeError || error instanceof SyntaxError || errorName(error) === "TimeoutError") return true;
   const status = statusOf(error);
   return status === 408 || status === 429 || (status !== undefined && status >= 500);
 }
@@ -178,7 +226,7 @@ function uuid() {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 function stopStream(stream: MediaStream) {
-  for (const track of stream.getTracks()) { track.onended = null; track.stop(); }
+  for (const track of stream.getTracks()) { track.onended = null; track.onmute = null; track.stop(); }
 }
 /** The audio inputs, to tell a real device change (a headset plugged in) from the list merely refreshing. */
 async function audioInputs() {
@@ -187,11 +235,10 @@ async function audioInputs() {
       .map(device => `${device.deviceId}:${device.groupId}`).sort().join("|");
   } catch { return ""; }
 }
-function micProblem(error: unknown) {
+const MIC_ERRORS = ["NotAllowedError", "SecurityError", "PermissionDeniedError", "NotFoundError", "OverconstrainedError", "DevicesNotFoundError", "NotReadableError", "AbortError", "TrackStartError"];
+function micProblem(error: unknown, device: VoiceDevice) {
   const name = errorName(error);
-  if (["NotAllowedError", "SecurityError", "PermissionDeniedError"].includes(name)) return new Problem("Microphone access is blocked for Model Chat. Allow the microphone for this site (iPhone: aA › Website Settings, or Settings › Apps › Safari › Microphone; Chrome, Edge and Brave: the icon at the left of the address bar), then tap Try again.");
-  if (["NotFoundError", "OverconstrainedError", "DevicesNotFoundError"].includes(name)) return new Problem("No microphone was found. Connect one, then tap Try again.");
-  if (["NotReadableError", "AbortError", "TrackStartError"].includes(name)) return new Problem("The microphone couldn't start; another app (a call, a recorder) may be using it. Close that app, then tap Try again.");
+  if (MIC_ERRORS.includes(name)) return new Problem(voiceFailure({ name }, device).text);
   return new Problem(`The microphone couldn't start${name ? ` (${name})` : ""}. Tap Try again.`);
 }
 function visualProblem(error: unknown, kind: Visual) {
@@ -202,10 +249,12 @@ function visualProblem(error: unknown, kind: Visual) {
   if (name === "NotReadableError") return "The camera is busy; another app may be using it.";
   return `The camera couldn't start${name ? ` (${name})` : ""}.`;
 }
-function problemText(error: unknown) {
-  if (error instanceof Problem) return error.message;
-  if (error instanceof TypeError) return "Can't reach Model Chat right now. Check your connection, then tap Try again.";
-  return `Voice mode stopped: ${errorText(error)}`;
+/** What the voice view says when voice chat can't start or carry on, and what its button does. */
+function problemFor(error: unknown, device: VoiceDevice): VoiceProblem {
+  if (error instanceof Problem) return { text: error.message, action: error.retry ? "retry" : "none" };
+  const name = errorName(error);
+  return voiceFailure({ status: statusOf(error), name, message: error instanceof Error ? error.message : undefined,
+    network: error instanceof TypeError || error instanceof SyntaxError, timeout: name === "TimeoutError" }, device);
 }
 const LANGUAGES: Record<string, string> = { en: "English", hi: "Hindi" };
 export function voiceLabel(voice: VoiceStatus["voices"][number]) {
@@ -232,6 +281,8 @@ interface Utterance {
 interface Reply {
   turn: Utterance;
   chatId: string | null;
+  /** The saved answer's message, once the host has started it (its start event). */
+  messageId: string | null;
   /** The voice session the finish request named, so an interruption can stop exactly this turn. */
   session: string | null;
   controller: AbortController;
@@ -245,7 +296,12 @@ interface EngineView {
   phase(phase: VoicePhase): void;
   /** The connecting step and when connecting began (null once connected); `tap` when it needs a tap on the circle. */
   connecting(state: { step: string; tap: boolean; since: number } | null): void;
-  problem(problem: { text: string; retry: boolean } | null): void;
+  problem(problem: VoiceProblem | null): void;
+  /**
+   * The page went to the background during a reply: the answer that carries on and is saved on the host, or "lost" when the host
+   * hadn't started it yet (the turn is dropped then); null clears it.
+   */
+  away(state: VoiceAway | null): void;
   notice(text: string): void;
   stage(text: string): void;
   heard(text: string): void;
@@ -304,6 +360,14 @@ class VoiceEngine {
   private sessionReady = false;
   /** The browser's own error name behind a connect failure (a Problem's message is ours), for the diagnostic. */
   private connectError: string | null = null;
+  private readonly device = thisDevice();
+  /** Why voice mode is paused: the page went to the background or its microphone was muted there (both resume on return), sound was interrupted, or you paused it. */
+  private pausedFor: "hidden" | "muted" | "interrupted" | "user" | null = null;
+  /** The chat of a reply left running in the background, refreshed on return so its answer shows. */
+  private awayChat: string | null = null;
+  /** The error behind the problem shown, for Sign in again, and what the problem offers (the circle does the same). */
+  private failure: unknown = null;
+  private problemAction: VoiceProblem["action"] = "retry";
 
   constructor(private readonly audio: AudioContext, private readonly props: () => VoiceModeProps, private readonly view: EngineView,
     private readonly video: () => HTMLVideoElement | null, private prefs: VoicePreferences) {
@@ -319,6 +383,7 @@ class VoiceEngine {
     window.addEventListener("online", this.onOnline);
     window.addEventListener("offline", this.onOffline);
     window.addEventListener("pagehide", this.onPageHide);
+    window.addEventListener("pageshow", this.onPageShow);
     navigator.mediaDevices?.addEventListener?.("devicechange", this.onDeviceChange);
     audio.addEventListener("statechange", this.onAudioState);
     this.raf = requestAnimationFrame(this.tick);
@@ -330,21 +395,48 @@ class VoiceEngine {
     this.connectSince = performance.now();
     this.sessionReady = false;
     this.connectError = null;
+    this.pausedFor = null;
     this.step("session");
     this.setPhase("connecting");
-    if (this.audio.state === "closed") { this.fail(new Problem("Voice mode was closed. Open it again from the message box.", false)); return; }
+    if (this.audio.state === "closed") {
+      const problem = new Problem("Voice chat's sound was closed by the browser. Close voice chat and tap the waveform again.", false);
+      this.connectError = "AudioContextClosed";
+      this.diagnose("failed", problem, "open");
+      this.fail(problem);
+      return;
+    }
     void this.audio.resume().catch(() => undefined);
+    let sessionFailed = false;
     try {
-      await Promise.all([this.session().then(id => { this.sessionReady = true; this.step(this.connectStep); return id; }), this.startMic()]);
+      await Promise.all([
+        this.verifiedSession().then(id => { this.sessionReady = true; this.step(this.connectStep); return id; }, error => { sessionFailed = true; throw error; }),
+        this.startMic(),
+      ]);
       if (this.closed || this.phase !== "connecting") return;
       this.diagnose("connected");
       this.view.connecting(null);
       this.setPhase("listening");
       this.checkSound();
     } catch (error) {
-      if (!this.closed && !isAbort(error)) this.diagnose("failed", error);
+      if (this.phase === "paused") return;
+      if (!this.closed && !isAbort(error)) {
+        if (sessionFailed) this.connectError = failureName(error);
+        this.diagnose("failed", error, sessionFailed ? "session" : undefined);
+      }
       this.fail(error);
     }
+  }
+  /** The voice session, checked first if it may have ended while the page was away; the check and the start together within SESSION_MS. */
+  private verifiedSession() {
+    const check = async () => {
+      const id = this.sessionId;
+      if (id) {
+        try { await retry(() => this.props().api(`/api/voice/sessions/${id}`), this.life.signal, 3); }
+        catch (error) { if (statusOf(error) !== 404) throw error; if (this.sessionId === id) this.sessionId = null; }
+      }
+      return this.session();
+    };
+    return withTimeout(check(), SESSION_MS);
   }
   /** Shows what connecting is waiting for. The microphone's steps take precedence; the session shows until it's ready. */
   private step(step: Step) {
@@ -357,16 +449,12 @@ class VoiceEngine {
    * Where connecting got to, for the host's audit (voice.connect): the step, the error's name, how long it took and how this browser
    * plays and captures sound. No audio or content. Reported on success too, so a slow iPhone shows up as well as a failed one.
    */
-  private diagnose(outcome: "connected" | "failed" | "abandoned", error?: unknown) {
-    const standalone = window.matchMedia?.("(display-mode: standalone)").matches || Boolean((navigator as Navigator & { standalone?: boolean }).standalone);
-    const clean = (text: string | null | undefined, max: number) => (text ?? "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, max) || null;
-    const body = {
-      outcome, step: this.connectStep, error: error ? clean(this.connectError ?? (error instanceof Problem ? "Problem" : errorName(error) || "Error"), 40) : null, ms: Math.round(performance.now() - this.connectSince),
-      sampleRate: Math.round(this.audio.sampleRate) || null, audioState: clean(String(this.audio.state), 20), capture: this.capture?.kind ?? null,
-      fallback: clean(this.capture?.fallback, 40), frames: Math.min(this.frames, 1_000_000), standalone,
-      device: isPhoneLike(navigator.userAgent, navigator.platform, navigator.maxTouchPoints) ? (/iPhone|iPad|iPod|Macintosh/.test(navigator.userAgent) ? "iphone" : "phone") : "computer",
-    };
-    void this.props().api("/api/voice/diagnostic", { method: "POST", body: JSON.stringify(body), keepalive: true }).catch(() => undefined);
+  private diagnose(outcome: "connected" | "failed" | "abandoned", error?: unknown, step?: DiagnosticStep) {
+    void voiceDiagnostic(this.props().api, {
+      outcome, step: step ?? this.connectStep, error: error ? this.connectError ?? (error instanceof Problem ? "Problem" : failureName(error)) : null,
+      ms: performance.now() - this.connectSince, sampleRate: this.audio.sampleRate, audioState: String(this.audio.state), capture: this.capture?.kind ?? null,
+      fallback: this.capture?.fallback, frames: this.frames,
+    });
   }
   close() {
     if (this.closed) return;
@@ -383,8 +471,10 @@ class VoiceEngine {
     window.removeEventListener("online", this.onOnline);
     window.removeEventListener("offline", this.onOffline);
     window.removeEventListener("pagehide", this.onPageHide);
+    window.removeEventListener("pageshow", this.onPageShow);
     navigator.mediaDevices?.removeEventListener?.("devicechange", this.onDeviceChange);
     this.audio.removeEventListener("statechange", this.onAudioState);
+    this.media("none");
     this.stopMic();
     this.stopPlayback();
     if (this.capture?.listener === this.listen) this.capture.listener = null;
@@ -399,10 +489,14 @@ class VoiceEngine {
   tapOrb() {
     this.enableSound();
     if (this.phase === "paused") void this.resume();
-    else if (this.phase === "error") void this.start();
+    else if (this.phase === "error") { if (this.problemAction === "signin") this.signInAgain(); else if (this.problemAction === "retry") void this.start(); }
     else if (this.phase === "reconnecting") void this.recover();
     else if (this.phase === "thinking" || this.phase === "speaking") this.interrupt(true);
     else if (this.phase === "listening" && this.utterance?.confirmed) this.endNow("manual");
+  }
+  /** The problem's Sign in again: the chat app signs out to its sign-in page, as for any expired sign-in. */
+  signInAgain() {
+    this.props().onError(this.failure);
   }
   setMuted(on: boolean) {
     if (this.muted === on) return;
@@ -458,14 +552,40 @@ class VoiceEngine {
     metrics().state = phase;
     this.view.phase(phase);
     this.checkSound();
+    this.media(phase === "paused" || phase === "error" ? "paused" : "playing");
+  }
+  /**
+   * Shows voice chat as playing media (the lock screen and notification controls, play and pause from a headset). Browsers other
+   * than the iPhone's keep a page that captures and plays audio running in the background; this makes that visible and controllable.
+   */
+  private media(state: "playing" | "paused" | "none") {
+    const session = typeof navigator === "undefined" ? undefined : navigator.mediaSession;
+    if (!session) return;
+    try {
+      if (state === "none") {
+        session.metadata = null;
+        session.playbackState = "none";
+        for (const action of ["play", "pause"] as const) session.setActionHandler(action, null);
+        return;
+      }
+      if (!session.metadata && typeof MediaMetadata === "function") session.metadata = new MediaMetadata({ title: "Voice chat", artist: "Model Chat" });
+      session.playbackState = state;
+      session.setActionHandler("play", () => { if (this.phase === "paused") void this.resume(); });
+      session.setActionHandler("pause", () => this.pause("user"));
+    } catch { /* Media controls aren't supported here. */ }
   }
   private fail(error: unknown) {
     if (this.closed || isAbort(error)) return;
-    this.reportAccount(error);
+    // An expired sign-in is shown here with Sign in again, rather than leaving voice chat without a word.
+    if (statusOf(error) !== 401) this.reportAccount(error);
     this.dropUtterance();
     this.interrupt(false);
     this.stopMic();
-    this.view.problem({ text: problemText(error), retry: !(error instanceof Problem) || error.retry });
+    this.failure = error;
+    this.pausedFor = null;
+    const problem = problemFor(error, this.device);
+    this.problemAction = problem.action;
+    this.view.problem(problem);
     this.setPhase("error");
   }
   /** Sign-in and workspace changes go to the chat app, which signs out or switches back as it does everywhere else. */
@@ -519,14 +639,15 @@ class VoiceEngine {
     let stream: MediaStream;
     this.step("permission");
     try { stream = await devices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } }); }
-    catch (error) { this.connectError = errorName(error) || "Error"; throw micProblem(error); }
+    catch (error) { this.connectError = errorName(error) || "Error"; throw micProblem(error, this.device); }
     // Opening the microphone can interrupt an iPhone's sound (a route change, Bluetooth switching profile): wake it, or ask for a tap.
     try { await this.awake(); } catch (error) { stopStream(stream); throw error; }
     let capture: Capture;
     this.step("capture");
     try { capture = await captureFor(this.audio); }
     catch (error) { this.connectError = errorName(error) || "Error"; stopStream(stream); throw new Problem(`This browser couldn't process microphone audio (${errorText(error)}).`, false); }
-    if (this.closed || this.phase === "paused") { stopStream(stream); return; }
+    // Paused meanwhile, or the session failed while the microphone was opening: don't leave it on.
+    if (this.closed || this.phase === "paused" || this.phase === "error") { stopStream(stream); return; }
     this.capture = capture;
     capture.listener = this.listen;
     this.mic = stream;
@@ -539,6 +660,8 @@ class VoiceEngine {
     for (const track of stream.getAudioTracks()) {
       track.enabled = !this.muted;
       track.onended = () => { if (this.mic === stream) this.micLost(); };
+      // A browser that stops the microphone while the page is in the background (Android when the screen locks): pause, and resume on return.
+      track.onmute = () => { if (this.mic === stream && document.visibilityState === "hidden") this.pause("muted"); };
     }
     this.inputs = await audioInputs();
     // Starting the microphone can pause playback on iPhones; it was unlocked by the opening tap, so this resumes it.
@@ -654,6 +777,8 @@ class VoiceEngine {
     this.view.heard("");
     this.view.spoken("", false);
     this.view.stage("");
+    this.view.away(null);
+    this.awayChat = null;
   }
   /**
    * Warms up the host's model session for this utterance. The values are fixed here and the finish request repeats them exactly
@@ -760,7 +885,7 @@ class VoiceEngine {
 
   // The reply
   private async runReply(utterance: Utterance, frame: { data: string; taken: string } | null) {
-    const reply: Reply = { turn: utterance, chatId: null, session: null, controller: new AbortController(), sent: false, done: false, empty: false, interrupted: false, lastIndex: -1 };
+    const reply: Reply = { turn: utterance, chatId: null, messageId: null, session: null, controller: new AbortController(), sent: false, done: false, empty: false, interrupted: false, lastIndex: -1 };
     const turn = utterance.metrics;
     this.reply = reply;
     this.setPhase("thinking");
@@ -827,6 +952,7 @@ class VoiceEngine {
     const now = performance.now();
     switch (item.type) {
       case "transcript": turn.transcript = now; turn.text = item.text; turn.language = item.language; this.view.heard(item.text); break;
+      case "start": reply.messageId = item.assistant.id; break;
       case "empty": reply.empty = true; turn.transcript ??= now; this.view.notice("Didn't catch that. Still listening."); break;
       case "delta": case "replace": turn.firstDelta ??= now; break;
       case "progress": this.view.stage(item.stage); break;
@@ -965,37 +1091,74 @@ class VoiceEngine {
   }
 
   // Backgrounding, network and sound
+  /**
+   * In the background, iPhones (every browser there uses Safari's engine) stop a page's microphone, so voice mode pauses: the reply in
+   * progress goes on and is saved on the host, and listening picks up again on return. Other browsers keep delivering microphone audio,
+   * so voice mode carries on listening, answering and speaking; if one mutes the microphone after all, it pauses the same way.
+   * The voice session stays open throughout (the host closes it after 10 idle minutes).
+   */
   private readonly onVisibility = () => {
-    // While sharing the screen you're probably showing another tab or window, so that keeps going.
-    if (document.visibilityState === "hidden" && this.visualKind !== "screen") this.pause();
+    if (document.visibilityState === "hidden") {
+      // While sharing the screen you're probably showing another tab or window, so that keeps going.
+      if (this.visualKind === "screen") return;
+      if (this.phase === "paused") { if (this.pausedFor !== "user") this.pausedFor = "hidden"; return; }
+      if (hiddenPolicy(this.device) === "pause") { this.pause("hidden"); return; }
+      // A camera stops in the background: it comes back with the page.
+      if (this.visualKind === "camera") { this.resumeCamera = true; this.stopVisual(); }
+      return;
+    }
+    if (this.awayChat) { const chatId = this.awayChat; void this.props().refreshChat(chatId).catch(error => this.reportAccount(error)); }
+    if (this.phase === "paused" && (this.pausedFor === "hidden" || this.pausedFor === "muted")) void this.resume();
+    else if (this.resumeCamera && LIVE.includes(this.phase)) { this.resumeCamera = false; void this.setVisual("camera"); }
   };
-  private pause() {
+  private pause(reason: "hidden" | "muted" | "interrupted" | "user") {
     if (this.closed || this.phase === "paused" || this.phase === "error") return;
+    const reply = this.reply;
+    const away: VoiceAway | null = !reply || reason === "user" ? null
+      : reply.messageId && reply.chatId ? { chatId: reply.chatId, messageId: reply.messageId } : "lost";
     this.dropUtterance();
     this.leaveReply();
     this.stopMic();
-    this.resumeCamera = this.visualKind === "camera";
-    if (this.resumeCamera) this.stopVisual();
+    this.resumeCamera = this.visualKind === "camera" || this.resumeCamera;
+    if (this.visualKind === "camera") this.stopVisual();
+    this.pausedFor = reason;
+    if (away) { this.awayChat = reply?.chatId ?? null; this.view.away(away); }
     this.setPhase("paused");
   }
   async resume() {
     if (this.closed || this.phase !== "paused") return;
+    this.pausedFor = null;
     this.enableSound();
+    this.connectSince = performance.now();
+    this.connectError = null;
+    this.sessionReady = false;
     this.setPhase("connecting");
+    this.step("session");
+    let sessionFailed = false;
     try {
-      await Promise.all([this.session(), this.startMic()]);
+      await Promise.all([
+        this.verifiedSession().then(id => { this.sessionReady = true; this.step(this.connectStep); return id; }, error => { sessionFailed = true; throw error; }),
+        this.startMic(),
+      ]);
       if (this.closed || (this.phase as VoicePhase) !== "connecting") return;
+      this.view.connecting(null);
       if (this.resumeCamera) { this.resumeCamera = false; void this.setVisual("camera"); }
       this.setPhase("listening");
-    } catch (error) { this.fail(error); }
+    } catch (error) {
+      if (this.phase === "paused") return;
+      if (!this.closed && !isAbort(error)) {
+        if (sessionFailed) this.connectError = failureName(error);
+        this.diagnose("failed", error, sessionFailed ? "session" : undefined);
+      }
+      this.fail(error);
+    }
   }
-  private readonly onPageHide = () => {
-    if (this.sessionId) this.deleteSession(this.sessionId);
-    this.sessionId = null;
-  };
+  // The voice session is kept: a page going into the back-forward cache is paused, and resumes when it's shown again.
+  private readonly onPageHide = (event: PageTransitionEvent) => { if (event.persisted) this.pause("hidden"); };
+  private readonly onPageShow = (event: PageTransitionEvent) => { if (event.persisted) this.onVisibility(); };
   private readonly onAudioState = () => {
-    // Safari's "interrupted": a phone call or another app took the audio.
-    if (String(this.audio.state) === "interrupted" && LIVE.includes(this.phase)) this.pause();
+    // Safari's "interrupted": a phone call or another app took the audio. In the background, it resumes with the page.
+    if (String(this.audio.state) === "interrupted" && LIVE.includes(this.phase)) this.pause(document.visibilityState === "hidden" ? "hidden" : "interrupted");
     else this.checkSound();
   };
   private readonly onOffline = () => { if (LIVE.includes(this.phase)) this.lostConnection(); };
@@ -1023,7 +1186,7 @@ class VoiceEngine {
       for (let attempt = 0; !this.closed && this.phase === "reconnecting"; attempt++) {
         await whenOnline(this.life.signal);
         try {
-          await this.session();
+          await this.verifiedSession();
           if (this.chatId) await this.props().refreshChat(this.chatId);
           else await this.props().api("/api/voice");
           if (this.closed || this.phase !== "reconnecting") return;
@@ -1080,7 +1243,8 @@ export function VoiceMode(props: VoiceModeProps) {
   const [phase, setPhase] = useState<VoicePhase>("connecting");
   const [connecting, setConnecting] = useState<{ step: string; tap: boolean; since: number } | null>(null);
   const [waited, setWaited] = useState({ since: 0, seconds: 0 });
-  const [problem, setProblem] = useState<{ text: string; retry: boolean } | null>(null);
+  const [problem, setProblem] = useState<VoiceProblem | null>(null);
+  const [away, setAway] = useState<VoiceAway | null>(null);
   const [notice, setNotice] = useState("");
   const [stage, setStage] = useState("");
   const [heard, setHeard] = useState("");
@@ -1095,6 +1259,7 @@ export function VoiceMode(props: VoiceModeProps) {
   const [prefs, setPrefs] = useState<VoicePreferences>(readSavedPreferences);
   const prefsRef = useRef(prefs);
   const [device] = useState(() => ({
+    kind: thisDevice(),
     phone: isPhoneLike(navigator.userAgent, navigator.platform, navigator.maxTouchPoints),
     camera: typeof navigator.mediaDevices?.getUserMedia === "function",
     screen: typeof navigator.mediaDevices?.getDisplayMedia === "function",
@@ -1105,12 +1270,21 @@ export function VoiceMode(props: VoiceModeProps) {
     if (node && !node.open) node.showModal();
     orb.current?.focus();
     const view: EngineView = {
-      phase: setPhase, connecting: setConnecting, problem: setProblem, notice: setNotice, stage: setStage, heard: setHeard, talking: setTalking, sound: setSoundBlocked, delay: setDelay,
+      phase: setPhase, connecting: setConnecting, problem: setProblem, away: setAway, notice: setNotice, stage: setStage, heard: setHeard, talking: setTalking, sound: setSoundBlocked, delay: setDelay,
       spoken: (text, append) => setSpoken(previous => append ? captionTail(`${previous} ${text}`, 1200) : text),
       visual: (kind, side) => { setVisual(kind); setFacing(side); },
       level: value => orb.current?.style.setProperty("--level", value.toFixed(3)),
     };
-    const instance = new VoiceEngine(latest.current.audio, () => latest.current, view, () => video.current, prefsRef.current);
+    let instance: VoiceEngine;
+    try { instance = new VoiceEngine(latest.current.audio, () => latest.current, view, () => video.current, prefsRef.current); }
+    catch (error) {
+      // The browser refused to set up sound for voice chat (a closed or broken AudioContext): say so, and record where it stopped.
+      const name = errorName(error) || "Error";
+      setPhase("error");
+      setProblem({ text: `This browser couldn't set up sound for voice chat (${name}). Close voice chat and tap the waveform again; if it keeps happening, reload Model Chat.`, action: "none" });
+      void voiceDiagnostic(latest.current.api, { outcome: "failed", step: "open", error: name, audioState: String(latest.current.audio.state) });
+      return;
+    }
     engine.current = instance;
     void instance.start();
     return () => { instance.close(); if (engine.current === instance) engine.current = null; };
@@ -1134,6 +1308,8 @@ export function VoiceMode(props: VoiceModeProps) {
 
   const current = models.find(item => item.id === model);
   const seeing = models.find(item => item.vision);
+  // The reply that went on while the page was in the background, from the saved chat (shown until you speak again).
+  const answered = awayCaption(away, props.lastAnswer);
   const voice = chooseVoice(prefs.voice, status.voices, status.defaultVoice);
   const look = phase === "listening" && muted ? "muted" : phase;
   const tapToStart = phase === "connecting" && Boolean(connecting?.tap);
@@ -1148,9 +1324,12 @@ export function VoiceMode(props: VoiceModeProps) {
   const hint = phase === "listening" ? muted ? "Unmute to talk." : talking ? "Pause when you're done, or tap the circle to send now." : "Talk naturally, in English, Hindi or both."
     : phase === "speaking" ? "Talk or tap the circle to interrupt."
     : phase === "thinking" ? "Tap the circle to cancel."
+    : phase === "paused" && away && away !== "lost" ? "The answer carries on and is saved in the chat while Model Chat is in the background."
     : phase === "reconnecting" ? "Waiting for the connection to Model Chat. Your answer is saved in the chat."
     : phase === "connecting" && connecting ? `${connecting.step}${seconds ? ` ·\u00a0${seconds}\u00a0s` : ""}` : "";
-  const orbLabel = tapToStart ? "Start listening" : phase === "paused" ? "Continue voice chat" : phase === "error" ? "Try again" : phase === "reconnecting" ? "Reconnect now"
+  const orbLabel = tapToStart ? "Start listening" : phase === "paused" ? "Continue voice chat"
+    : phase === "error" ? problem?.action === "signin" ? "Sign in again" : problem?.action === "none" ? "Voice chat stopped" : "Try again"
+    : phase === "reconnecting" ? "Reconnect now"
     : phase === "thinking" || phase === "speaking" ? "Interrupt the answer" : talking ? "Send what I said now" : "Voice chat";
   const orbIcon = look === "muted" ? <MicOff size={28} /> : look === "paused" || tapToStart ? <Mic size={28} /> : look === "error" ? <RefreshCw size={28} />
     : look === "connecting" || look === "reconnecting" ? <LoaderCircle className="spin" size={28} /> : null;
@@ -1174,13 +1353,17 @@ export function VoiceMode(props: VoiceModeProps) {
       <p className="voice-status" role="status">{statusText}</p>
       {hint && <p className="voice-hint">{hint}</p>}
       {problem && <div className="voice-problem" role="alert"><p>{problem.text}</p>
-        {problem.retry && <button type="button" className="primary-button" onClick={() => void engine.current?.start()}><RefreshCw size={16} aria-hidden="true" />Try again</button>}</div>}
+        {problem.action === "retry" && <button type="button" className="primary-button" onClick={() => void engine.current?.start()}><RefreshCw size={16} aria-hidden="true" />Try again</button>}
+        {problem.action === "signin" && <button type="button" className="primary-button" onClick={() => engine.current?.signInAgain()}>Sign in again</button>}
+        {problem.action === "none" && <button type="button" className="secondary-button" onClick={onClose}>Close voice chat</button>}</div>}
       {soundBlocked && !problem && <button type="button" className="voice-pill" onClick={() => engine.current?.enableSound()}><Volume2 size={16} aria-hidden="true" />Tap to turn on sound</button>}
       {visual !== "off" && !current?.vision && <div className="voice-pill warn" role="status">
         <span>{current?.name || "This model"} can&apos;t see images, so your {visual === "camera" ? "camera" : "screen"} isn&apos;t sent.{seeing ? "" : " None of your models can."}</span>
         {seeing && <button type="button" className="text-button" onClick={() => onModel(seeing.id)}>Use {seeing.name}</button>}
       </div>}
       {notice && <p className="voice-notice" role="status">{notice}</p>}
+      {answered && <div className="voice-captions voice-away" role="status"><p className="voice-caption-reply">{answered}</p></div>}
+      {device.kind === "iphone" && phase !== "error" && <p className="voice-note voice-away-note">On iPhone, listening pauses while Model Chat isn&apos;t on screen and picks up again when you come back.</p>}
       {prefs.captions && (heard || spoken) && <div className="voice-captions">
         {heard && <p className="voice-caption-you"><span className="sr-only">You said: </span>{heard}</p>}
         {spoken && <p className="voice-caption-reply"><span className="sr-only">Answer: </span>{captionTail(spoken)}</p>}

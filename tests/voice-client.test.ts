@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   PcmQueue, RecentAudio, Resampler, VoiceActivityDetector, base64ToBytes, bytesToBase64, floatToPcm16, pcm16Base64ToFloat32,
-  pcm16ToBytes, readPreferences, VOICE_WEB_DEFAULT, type VadEvent,
+  pcm16ToBytes, readPreferences, VOICE_WEB_DEFAULT, awayCaption, hiddenPolicy, voiceBlocked, voiceDevice, voiceFailure, type VadEvent,
 } from "../lib/voice-client";
 
 const RATE = 16_000;
@@ -147,4 +147,71 @@ test("saved preferences are validated", () => {
     { voice: "hi-1", speed: 1.3, pause: "normal", web: VOICE_WEB_DEFAULT, captions: false });
   assert.equal(readPreferences('{"web":false}').web, false, "a switch you turned off stays off");
   assert.equal(readPreferences("not json").pause, "normal");
+});
+
+const IPHONE = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Mobile/15E148 Safari/604.1";
+const IPHONE_CHROME = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0.6778.73 Mobile/15E148 Safari/604.1";
+const IPAD_AS_MAC = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15";
+const ANDROID = "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
+const WINDOWS = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
+
+test("in the background, every iPhone browser pauses voice chat; Android and desktop browsers carry on", () => {
+  assert.equal(voiceDevice(IPHONE, "iPhone", 5), "iphone");
+  assert.equal(voiceDevice(IPHONE_CHROME, "iPhone", 5), "iphone");
+  assert.equal(voiceDevice(IPAD_AS_MAC, "MacIntel", 5), "iphone");
+  assert.equal(voiceDevice(IPAD_AS_MAC, "MacIntel", 0), "computer");
+  assert.equal(voiceDevice(ANDROID, "Linux armv8l", 5), "android");
+  assert.equal(voiceDevice(WINDOWS, "Win32", 0), "computer");
+  assert.equal(hiddenPolicy("iphone"), "pause");
+  assert.equal(hiddenPolicy("android"), "continue");
+  assert.equal(hiddenPolicy("computer"), "continue");
+});
+
+test("voice chat says why it can't start and what to do, instead of stopping silently", () => {
+  const signIn = voiceFailure({ status: 401, message: "Sign in to continue." }, "iphone");
+  assert.equal(signIn.action, "signin");
+  assert.match(signIn.text, /sign-in on this phone has expired/i);
+  assert.match(voiceFailure({ status: 401 }, "computer").text, /in this browser/);
+  assert.match(voiceFailure({ status: 404, message: "This voice session ended." }, "iphone").text, /ended.*Try again/);
+  // The tunnel's own errors and unreadable pages: the server isn't answering, whatever text came back.
+  for (const failure of [{ status: 502, message: "Bad gateway" }, { status: 530, message: "x" }, { network: true }, { status: 500 }]) {
+    const shown = voiceFailure(failure, "iphone");
+    assert.equal(shown.action, "retry");
+    assert.match(shown.text, /server isn't answering/);
+  }
+  // Model Chat's own explanation is shown as it is.
+  assert.equal(voiceFailure({ status: 503, message: "Voice chat needs its speech engine; run npm run setup:voice on the host." }, "computer").text,
+    "Voice chat needs its speech engine; run npm run setup:voice on the host.");
+  assert.match(voiceFailure({ timeout: true }, "android").text, /20 seconds/);
+  assert.match(voiceFailure({ status: 429, message: "Too many" }, "computer").text, /busy/);
+  // A blocked microphone: where to allow it on that device.
+  assert.match(voiceFailure({ name: "NotAllowedError" }, "iphone").text, /Settings › Apps › Safari/);
+  assert.match(voiceFailure({ name: "NotAllowedError" }, "android").text, /left of the address bar › Permissions/);
+  assert.match(voiceFailure({ name: "SecurityError" }, "computer").text, /allow the microphone/);
+  assert.match(voiceFailure({ name: "NotFoundError" }, "computer").text, /No microphone/);
+  assert.match(voiceFailure({ name: "NotReadableError" }, "iphone").text, /in use by another app/);
+  assert.match(voiceFailure({ name: "WeirdError" }, "iphone").text, /\(WeirdError\)\. Tap Try again/);
+});
+
+test("a tap on Voice chat that can't start it explains why; while models load it opens", () => {
+  const ready = { loading: false, replyRunning: false, modelsLoading: false, models: 3, modelAvailable: true };
+  assert.equal(voiceBlocked(ready), null);
+  assert.equal(voiceBlocked({ ...ready, modelsLoading: true, models: 0, modelAvailable: false }), null);
+  assert.equal(voiceBlocked({ ...ready, loading: true })?.step, "loading");
+  assert.equal(voiceBlocked({ ...ready, replyRunning: true })?.step, "reply");
+  assert.equal(voiceBlocked({ ...ready, models: 0, modelAvailable: false })?.step, "models");
+  assert.equal(voiceBlocked({ ...ready, modelAvailable: false })?.step, "model");
+  assert.match(voiceBlocked({ ...ready, replyRunning: true })!.text, /stop it/);
+});
+
+test("on return, voice chat shows the answer that went on in the background, and says when the question never reached the host", () => {
+  const away = { chatId: "chat-1", messageId: "answer-2" };
+  assert.equal(awayCaption(null, { id: "answer-2", text: "Hi.", status: "complete" }), "");
+  // The previous answer in the same chat is never shown as this one.
+  assert.equal(awayCaption(away, { id: "answer-1", text: "An older answer.", status: "complete" }), "Still answering in the chat\u2026");
+  assert.equal(awayCaption(away, null), "Still answering in the chat\u2026");
+  assert.equal(awayCaption(away, { id: "answer-2", text: "Paris is", status: "streaming" }), "Still answering in the chat\u2026 Paris is");
+  assert.equal(awayCaption(away, { id: "answer-2", text: "Paris is the capital.", status: "complete" }), "Answered while Model Chat was in the background: Paris is the capital.");
+  assert.match(awayCaption(away, { id: "answer-2", text: "", status: "error" }), /stopped while Model Chat was in the background/);
+  assert.match(awayCaption("lost", { id: "answer-1", text: "An older answer.", status: "complete" }), /may not have been answered.*ask again/);
 });

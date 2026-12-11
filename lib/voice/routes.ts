@@ -18,11 +18,15 @@ export interface VoiceTurnChoice { chatId: string; model: string; thinking?: Thi
 export type PrepareVoiceTurn = (vs: ReturnType<typeof voiceSession>, input: VoiceTurnChoice) => Promise<void>;
 /** Starts the turn's reply speculatively at a pause (the turn's transcript so far, with these settings); see Speculation. */
 export type SpeculateVoiceTurn = (vs: ReturnType<typeof voiceSession>, turn: string, seq: number, input: VoiceTurnChoice) => void;
-/** Where opening voice mode got to in the browser (see VoiceEngine.diagnose): names and numbers only, never audio or content. */
+/**
+ * Where opening voice mode got to in the browser (see VoiceEngine.diagnose): names and numbers only, never audio or content.
+ * `blocked` is a tap on Voice chat while it couldn't start (step: what it waited for); step `open` is the tap itself (creating sound).
+ */
 const word = (max: number) => z.string().regex(new RegExp(`^[A-Za-z0-9_-]{1,${max}}$`));
+export const DIAGNOSTIC_STEPS = ["open", "session", "permission", "wake", "tap", "capture", "sound", "models", "model", "reply", "loading"] as const;
 const diagnosticSchema = z.object({
-  outcome: z.enum(["connected", "failed", "abandoned"]),
-  step: z.enum(["session", "permission", "wake", "tap", "capture", "sound"]),
+  outcome: z.enum(["connected", "failed", "abandoned", "blocked"]),
+  step: z.enum(DIAGNOSTIC_STEPS),
   error: word(40).nullable(),
   ms: z.number().int().min(0).max(24 * 3_600_000),
   sampleRate: z.number().int().min(0).max(768_000).nullable(),
@@ -30,6 +34,15 @@ const diagnosticSchema = z.object({
   capture: z.enum(["audioworklet", "scriptprocessor"]).nullable(),
   fallback: word(40).nullable(),
   frames: z.number().int().min(0).max(1_000_000),
+  standalone: z.boolean(),
+  device: z.enum(["iphone", "phone", "computer"]),
+}).strict();
+/** Dictate (the browser's own speech recognition, not voice chat): how each attempt ended, never what was said. */
+const dictationSchema = z.object({
+  outcome: z.enum(["ended", "failed"]),
+  error: word(40).nullable(),
+  ms: z.number().int().min(0).max(24 * 3_600_000),
+  heard: z.boolean(),
   standalone: z.boolean(),
   device: z.enum(["iphone", "phone", "computer"]),
 }).strict();
@@ -53,7 +66,13 @@ export async function handleVoiceApi(request: Request, s: string[], ctx: AccessC
     const d = await readJson(request, diagnosticSchema, 4096);
     const reason = `${d.outcome} step=${d.step} error=${d.error ?? "-"} ms=${d.ms} rate=${d.sampleRate ?? "-"} audio=${d.audioState ?? "-"} capture=${d.capture ?? "-"}`
       + ` fallback=${d.fallback ?? "-"} frames=${d.frames} standalone=${d.standalone ? 1 : 0} device=${d.device}`;
-    guard.record(ctx, "voice.connect", null, d.outcome === "connected" ? "allowed" : "error", reason, true);
+    guard.record(ctx, "voice.connect", null, d.outcome === "connected" ? "allowed" : d.outcome === "blocked" ? "denied" : "error", reason, true);
+    return Response.json({ ok: true });
+  }
+  if (s.length === 2 && s[1] === "dictation" && method === "POST") {
+    const d = await readJson(request, dictationSchema, 2048);
+    const reason = `${d.outcome} error=${d.error ?? "-"} ms=${d.ms} heard=${d.heard ? 1 : 0} standalone=${d.standalone ? 1 : 0} device=${d.device}`;
+    guard.record(ctx, "voice.dictation", null, d.outcome === "ended" && d.heard ? "allowed" : "error", reason, true);
     return Response.json({ ok: true });
   }
   if (s.length === 2 && s[1] === "sessions" && method === "POST") {
@@ -68,6 +87,8 @@ export async function handleVoiceApi(request: Request, s: string[], ctx: AccessC
   const sessionId = s[2];
   if (s[1] !== "sessions" || !sessionId || !z.uuid().safeParse(sessionId).success) throw new AppError(404, "Endpoint not found.");
   const vs = voiceSession(sessionId, userId, ctx.sessionId);
+  // Coming back to a page that was in the background: is this voice session still open? (A 404 means start a new one.)
+  if (s.length === 3 && method === "GET") return Response.json({ ok: true });
   if (s.length === 3 && method === "DELETE") {
     closeVoiceSession(vs.id);
     guard.record(ctx, "voice.stop", vs.id, "allowed", "closed", true);

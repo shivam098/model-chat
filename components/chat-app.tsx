@@ -16,8 +16,8 @@ import { ModelPicker } from "./model-picker";
 import { ImagePlaceholder, ImageTile, isImageFile } from "./image-view";
 import { ACTIVE_RESEARCH, ResearchCard } from "./research-card";
 import { ThreadNav } from "./thread-nav";
-import { VoiceMode, readSavedPreferences, savePreferences, unlockVoiceAudio, voiceLabel } from "./voice-mode";
-import { LineSplitter, VOICE_SPEED, chooseVoice, pcm16Base64ToFloat32 } from "@/lib/voice-client";
+import { VoiceMode, dictationDiagnostic, readSavedPreferences, savePreferences, unlockVoiceAudio, voiceDiagnostic, voiceLabel, voiceUnlockError } from "./voice-mode";
+import { LineSplitter, VOICE_CHAT_HINT, VOICE_SPEED, chooseVoice, pcm16Base64ToFloat32, voiceBlocked } from "@/lib/voice-client";
 import { isThinkingLevel, nearestLevel, THINKING_LABELS, type ThinkingLevel } from "@/lib/thinking";
 import { THEME_STORAGE_KEY, type Theme } from "@/lib/theme";
 import { softwareRendering } from "@/lib/render-tier";
@@ -41,6 +41,15 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 function message(error: unknown) { return error instanceof Error ? error.message : "Something went wrong. Please try again."; }
+/** The open chat's latest answer, for voice chat's "answered while Model Chat was in the background". */
+function lastAnswer(detail: ChatDetail | null) {
+  const messages = detail?.messages ?? [];
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const item = messages[index];
+    if (item.role === "assistant") return { id: item.id, chatId: item.chatId, text: item.content, status: item.status };
+  }
+  return null;
+}
 /** Read aloud's voice and speed on the host: the same choice as voice chat's settings, saved in this browser. */
 function ReadAloudVoice({ status }: { status: VoiceStatus }) {
   const [prefs, setPrefs] = useState(() => readSavedPreferences());
@@ -220,6 +229,8 @@ export function ChatApp() {
   const fileInput = useRef<HTMLInputElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
   const recognition = useRef<Dictation | null>(null);
+  /** Dictation was stopped with its button, so ending without words isn't a problem worth a notice. */
+  const dictationStopped = useRef(false);
   const generation = useRef<AbortController | null>(null);
   const uploadController = useRef<AbortController | null>(null);
   const transferControllers = useRef(new Map<string, AbortController>());
@@ -259,6 +270,8 @@ export function ChatApp() {
   const replyRunning = busy || remoteBusy || researchActive;
   const acting = Boolean(actor && user && actor.id !== user.id);
   const modelAvailable = models.some(m => m.id === selectedModel);
+  // Why a tap on Voice chat can't start it now (it says so rather than doing nothing).
+  const voiceBlock = voiceBlocked({ loading: composeLocked, replyRunning, modelsLoading: modelLoading, models: models.length, modelAvailable });
   const newImageCount = readyPending.reduce((count, file) => count + (file.mimeType?.startsWith("image/") ? 1 : file.frameCount || 0), 0);
   const imageLimit = models.find(model => model.id === selectedModel)?.maxImages || 0;
   const extraImageRequests = imageLimit ? Math.ceil(Math.max(0, newImageCount - imageLimit) / imageLimit) : 0;
@@ -1144,9 +1157,17 @@ export function ChatApp() {
     const owner = userRef.current?.id;
     const selectedChat = selection.current;
     const current = () => recognition.current === instance && epoch === workspaceEpoch.current && owner === userRef.current?.id && selectedChat === selection.current;
+    // How this attempt ends (never what was said) goes to the audit, so "it stopped and heard nothing" leaves evidence.
+    const began = performance.now();
+    let heard = false;
+    let failed: string | null = null;
+    const hint = voiceAvailable ? ` ${VOICE_CHAT_HINT}` : "";
+    const audit = () => { if (!acting) void dictationDiagnostic(api, { outcome: failed ? "failed" : "ended", error: failed, ms: performance.now() - began, heard }); };
+    dictationStopped.current = false;
     instance.lang = navigator.language || "en-US"; instance.interimResults = true; instance.continuous = true;
     instance.onresult = event => {
       if (!current()) return;
+      heard = true;
       let final = ""; let interimText = "";
       for (let i = event.resultIndex; i < event.results.length; i++) {
         if (event.results[i].isFinal) final += event.results[i][0].transcript + " ";
@@ -1164,10 +1185,20 @@ export function ChatApp() {
       }
       setInterim(interimText);
     };
-    instance.onerror = event => { if (!current()) return; if (event.error !== "aborted") setNotice(voiceError(event.error)); setListening(false); setInterim(""); };
-    instance.onend = () => { if (current()) { setListening(false); setInterim(""); } };
+    instance.onerror = event => {
+      if (!current()) return;
+      if (event.error !== "aborted") { failed = event.error; setNotice(`${voiceError(event.error)}${hint}`); }
+      setListening(false); setInterim("");
+    };
+    instance.onend = () => {
+      if (!current()) return;
+      setListening(false); setInterim("");
+      if (!heard && !failed && !dictationStopped.current) setNotice(`Dictation stopped without hearing anything. Tap the microphone and start speaking straight away, or type instead.${hint}`);
+      audit();
+    };
     recognition.current = instance;
-    try { instance.start(); setListening(true); } catch (error) { setNotice(message(error)); }
+    try { instance.start(); setListening(true); }
+    catch (error) { failed = (error as { name?: string } | null)?.name || "Error"; setNotice(`${message(error)}${hint}`); audit(); }
   }
   /**
    * Starting to type asks the host to start this chat's Copilot session now (nothing is sent, so it costs nothing); the message then
@@ -1282,8 +1313,15 @@ export function ChatApp() {
   // Voice chat's sound must start inside this tap (iPhones), so its AudioContext is created here and handed to the voice view.
   function openVoice() {
     if (!voiceAvailable || voiceAudio) return;
+    if (voiceBlock) { setNotice(voiceBlock.text); void voiceDiagnostic(api, { outcome: "blocked", step: voiceBlock.step }); return; }
     const context = unlockVoiceAudio();
-    if (!context) { setNotice("Voice chat needs a browser that can play audio. Try Safari, Chrome, Edge or Brave."); return; }
+    if (!context) {
+      const reason = voiceUnlockError();
+      setNotice(reason === "NoAudioContext" ? "Voice chat needs a browser that can play audio. Try Safari, Chrome, Edge or Brave."
+        : `This browser wouldn't start sound for voice chat${reason ? ` (${reason})` : ""}. Close other apps playing sound, then tap Voice chat again; if it keeps happening, reload Model Chat.`);
+      void voiceDiagnostic(api, { outcome: "failed", step: "open", error: reason });
+      return;
+    }
     stopDictation(); stopSpeaking();
     setVoiceAudio(context);
   }
@@ -1528,7 +1566,7 @@ export function ChatApp() {
                 : <button type="button" className="icon-button tool" aria-label="Attach files" title="Attach files. You can also drop files here or paste images; Send includes all of them." onClick={() => fileInput.current?.click()} disabled={uploadLocked}>{uploading ? <LoaderCircle className="spin" size={18} /> : <Plus size={20} />}</button>}
               <button type="button" className={`icon-button tool ${listening ? "active" : ""}`} aria-label={listening ? "Stop dictation" : "Dictate"} disabled={composeLocked || !dictationAvailable}
                 title={!dictationAvailable ? "Dictation unavailable in this browser; text chat works." : listening ? "Stop dictation" : "Dictate with your browser's speech service"}
-                onClick={() => listening ? recognition.current?.stop() : startDictation()}><Mic size={18} /></button>
+                onClick={() => { if (listening) { dictationStopped.current = true; recognition.current?.stop(); } else startDictation(); }}><Mic size={18} /></button>
               {webInfo?.enabled && !codeChat && <span className="web-chip" title="Web search is on: the model can search the web for current information and cite its sources.">
                 <Globe size={14} aria-hidden="true" /><span>Web</span></span>}
               {researchAvailable && <button type="button" className="research-chip" aria-pressed={researchMode} disabled={composeLocked}
@@ -1551,8 +1589,8 @@ export function ChatApp() {
             <div className="send-group">{draft.length > LIMITS.inputCharacters * 0.9 && <small>{draft.length.toLocaleString()}/{LIMITS.inputCharacters.toLocaleString()}</small>}
               <ModelPicker models={models} value={selectedModel} thinking={thinking} loading={modelLoading} disabled={composeLocked || modelLoading || !models.length}
                 onModel={id => { setSelectedModel(id); setDraftState("saving"); }} onThinking={level => { setThinking(level); setDraftState("saving"); }} />
-              {voiceAvailable && <button type="button" className="voice-button" aria-label="Voice chat" disabled={composeLocked || !modelAvailable || replyRunning} onClick={openVoice}
-                title={replyRunning ? "Wait for the current reply to finish, or stop it, to start voice chat" : "Voice chat: talk with the model and hear its answers"}><AudioLines size={18} /></button>}
+              {voiceAvailable && <button type="button" className="voice-button" aria-label="Voice chat" aria-disabled={voiceBlock ? true : undefined} onClick={openVoice}
+                title={voiceBlock?.text ?? "Voice chat: talk with the model and hear its answers"}><AudioLines size={18} /></button>}
               {busy || remoteBusy || researchActive ? <button type="button" className="send-button stop" aria-label={researchActive ? "Stop research" : "Stop reply"} title={researchActive ? "Stop the research run. Pages read so far stay in its details." : "Stop the reply; partial text is kept. You can keep writing meanwhile."} onClick={() => void stop()}><Square size={14} fill="currentColor" /></button> :
                 <button type="submit" className="send-button" aria-label={researchMode ? "Plan research" : "Send message"} title={researchMode ? "Draft a research plan (Enter). You review it before research starts." : "Send (Enter). Shift + Enter adds a new line."} disabled={!draft.trim() || locked || !modelAvailable || codeBlocked}><ArrowUp size={18} /></button>}
             </div>
@@ -1582,7 +1620,7 @@ export function ChatApp() {
       replyRunning={busy || remoteBusy} onStopReply={() => void stop()} />}
     {voiceAudio && voiceAvailable && voiceInfo && <VoiceMode key={user.id} audio={voiceAudio} status={voiceInfo} api={api} openStream={voiceStream} ensureChat={ensureChat}
       refreshChat={refreshChat} models={models} model={selectedModel} thinking={thinkingLevel ?? null} onModel={id => { setSelectedModel(id); setDraftState("saving"); }}
-      onClose={() => setVoiceAudio(null)} onError={report} />}
+      onClose={() => setVoiceAudio(null)} onError={report} lastAnswer={lastAnswer(detail)} />}
     {projectPicker && <Dialog title="Open a project" onClose={() => setProjectPicker(false)}>
       <ProjectPicker api={api} root={codeStatus?.projectsRoot || null} platform={codeStatus?.platform} onOpen={openCodeChat} />
     </Dialog>}

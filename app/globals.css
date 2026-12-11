@@ -781,7 +781,9 @@ p.browser-message{flex-direction:row;justify-content:center;gap:8px}
 @media (prefers-reduced-motion:reduce){.lightbox{animation:none}}
 /* Voice chat: the composer's sound-wave button, "Spoken" marks, and a full-screen view whose orb follows your voice and the answer's */
 .voice-button{display:grid;place-items:center;width:40px;height:40px;padding:0;border:0;border-radius:50%;background:var(--raised);color:var(--text)}
-.voice-button:hover:not(:disabled){background:var(--accent-fill);color:var(--on-accent)}
+.voice-button:hover:not(:disabled):not([aria-disabled="true"]){background:var(--accent-fill);color:var(--on-accent)}
+/* Still tappable while it can't start: the tap explains why. */
+.voice-button[aria-disabled="true"]{opacity:.45;cursor:not-allowed}
 .voice-mark{display:inline-flex;align-items:center;color:var(--text-3)}
 .user-actions>.voice-mark{opacity:1;padding:0 4px}
 .voice-mode{position:fixed;inset:0;width:100%;max-width:none;height:100%;max-height:none;margin:0;padding:0;border:0;overflow:hidden;background:var(--bg);color:var(--text)}
@@ -825,6 +827,8 @@ button.voice-pill:hover{background:var(--raised)}
 .voice-captions{display:flex;flex-direction:column;gap:8px;width:min(680px,100%);min-height:0;overflow:hidden}
 .voice-caption-you{margin:0;font-size:14px;line-height:22px;color:var(--text-3)}
 .voice-caption-reply{margin:0;font-size:18px;line-height:28px;color:var(--text)}
+.voice-away .voice-caption-reply{font-size:15px;line-height:24px;color:var(--text-2)}
+.voice-away-note{max-width:30rem;text-align:center}
 .voice-preview{position:absolute;z-index:1;top:calc(64px + env(safe-area-inset-top));right:calc(16px + env(safe-area-inset-right));width:min(30vw,240px);max-height:28dvh;border:1px solid var(--line-strong);border-radius:12px;background:#000;object-fit:cover;box-shadow:var(--shadow-lg)}
 .voice-preview[hidden]{display:none}
 .voice-preview.mirrored{transform:scaleX(-1)}

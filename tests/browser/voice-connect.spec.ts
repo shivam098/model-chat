@@ -3,6 +3,7 @@ import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { signUp } from "./accounts";
 
 /**
  * Opening voice mode when the browser's sound misbehaves, as on iPhones: sound that stays asleep until a tap, an audio worklet that
@@ -38,13 +39,7 @@ test.beforeAll(async () => {
     : await chromium.launch({ channel: "msedge", args: ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream", `--use-file-for-fake-audio-capture=${silent}`] });
   // One account for every case (sign-ups are rate-limited).
   const context = await browser.newContext({ baseURL: "http://127.0.0.1:3211" });
-  const page = await context.newPage();
-  await page.goto("/");
-  await page.getByRole("button", { name: "Create an account", exact: true }).click();
-  await page.getByLabel("Email", { exact: true }).fill(email);
-  await page.getByLabel("Password", { exact: true }).fill(password);
-  await page.getByRole("button", { name: "Create account", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "Start with a question or a file" })).toBeVisible({ timeout: 30_000 });
+  await signUp(await context.newPage(), email, password);
   storage = await context.storageState();
   await context.close();
 });
